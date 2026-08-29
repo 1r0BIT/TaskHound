@@ -27,7 +27,7 @@ def test_help_output_includes_dpapi():
 
         output = sys.stdout.getvalue()
 
-        assert "--no-loot" in output, "Missing --no-loot flag"
+        assert "--loot" in output, "Missing --loot flag"
         assert "--dpapi-key" in output, "Missing --dpapi-key flag"
         assert "DPAPI" in output, "Missing DPAPI section"
 

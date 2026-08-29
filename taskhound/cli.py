@@ -647,9 +647,9 @@ This scan involves:
 [bold red]This WILL trigger EDR/SOC alerts on monitored hosts![/]
 
 [dim]To reduce noise:[/]
-  [green]--no-lsa[/]        Skip LSA secret extraction (most noisy)
+  [green]--loot files[/]   Collect DPAPI blobs but skip LSA extraction (most noisy)
   [green]--no-credguard[/]  Skip Credential Guard detection
-  [green]--no-loot[/]       Skip all credential extraction
+  [green]--loot off[/]      Skip all credential extraction
   [green]--opsec[/]         Disable all noisy operations at once
 
 [dim]To skip this prompt in the future:[/]

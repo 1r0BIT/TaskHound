@@ -332,7 +332,7 @@ def process_target(
 
         # Credential Guard detection (EXPERIMENTAL, only if enabled)
         # Skipped when RPC is disabled (remote registry requires RPC)
-        # Skipped when --loot + --no-lsa is NOT set: LSA extraction via regsecrets
+        # Skipped unless --loot full: LSA extraction via regsecrets
         # will start RemoteRegistry anyway, so doing it twice is wasteful and noisy
         if credguard_detect and not no_rpc and not (loot and not no_lsa):
             credguard_status = check_credential_guard(smb, target)
@@ -528,11 +528,11 @@ def process_target(
     if not services_only:
         backup_target_dir = setup_backup_directory(target, backup_dir, debug=debug)
 
-    # LSA extraction via registry-only approach (if --loot and not --no-lsa)
+    # LSA extraction via registry-only approach (--loot full)
     # This extracts DPAPI system keys AND service credentials in one pass
     lsa_result = None
     effective_dpapi_key = dpapi_key  # User-provided key takes priority
-    if loot and not no_lsa and not opsec:
+    if loot and not no_lsa:
         from ..lsa.extractor import extract_lsa_secrets
 
         lsa_result = extract_lsa_secrets(

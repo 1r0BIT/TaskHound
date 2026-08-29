@@ -250,7 +250,7 @@ def load_config() -> dict[str, Any]:
     # DPAPI
     dpapi = config_data.get("dpapi", {})
     if "loot" in dpapi:
-        defaults["loot"] = dpapi["loot"]
+        defaults["loot_mode"] = "full" if dpapi["loot"] else "off"
     if "key" in dpapi:
         defaults["dpapi_key"] = dpapi["key"]
 
@@ -526,7 +526,7 @@ def build_parser() -> argparse.ArgumentParser:
     scan.add_argument(
         "--opsec",
         action="store_true",
-        help="OPSEC safe mode: Disables noisy operations. Equivalent to --no-ldap --no-rpc --no-loot --no-credguard --no-validate-creds --threads 1. "
+        help="OPSEC safe mode: Disables noisy operations. Equivalent to --no-ldap --no-rpc --loot off --no-credguard --no-validate-creds --threads 1. "
         "Forces sequential scanning and limits SID resolution to BloodHound data and local cache only. "
         "Tip: Combine with --jitter for randomized timing between hosts.",
     )
@@ -565,22 +565,17 @@ def build_parser() -> argparse.ArgumentParser:
         help="Disable credential validation via Task Scheduler RPC. Reduces RPC traffic.",
     )
 
-    scan.add_argument(
-        "--no-lsa",
-        action="store_true",
-        help="Disable registry-based LSA secret extraction. By default, --loot uses Remote Registry "
-        "to extract service credentials and DPAPI system keys without writing files to disk. "
-        "This is noisier than basic scanning (starts RemoteRegistry, reads LSA policy keys). "
-        "Use this flag if you want DPAPI file collection without LSA extraction.",
-    )
-
     # DPAPI decryption options
     dpapi = ap.add_argument_group("DPAPI Credential Decryption")
     dpapi.add_argument(
-        "--no-loot",
-        action="store_true",
-        help="Disable automatic collection of DPAPI credential blobs. By default, TaskHound collects "
-        "credential files for offline decryption or immediate decryption if --dpapi-key is provided.",
+        "--loot",
+        choices=["off", "files", "full"],
+        default="full",
+        dest="loot_mode",
+        help="Credential looting depth (default: full). "
+        "off = collect nothing; "
+        "files = collect DPAPI credential blobs only (no LSA extraction); "
+        "full = also extract LSA secrets + DPAPI system keys via Remote Registry (noisier).",
     )
     dpapi.add_argument(
         "--dpapi-key",
@@ -749,8 +744,7 @@ def validate_args(args):
             args.no_ldap = True
         if not args.no_rpc:
             args.no_rpc = True
-        if not getattr(args, 'no_loot', False):
-            args.no_loot = True
+        args.loot_mode = "off"
         if not getattr(args, 'no_credguard', False):
             args.no_credguard = True
         if not getattr(args, 'no_validate_creds', False):
@@ -763,7 +757,9 @@ def validate_args(args):
     # These are the "effective" settings after processing --opsec and --no-rpc
     args.credguard_detect = not getattr(args, 'no_credguard', False)
     args.validate_creds = not getattr(args, 'no_validate_creds', False)
-    args.loot = not getattr(args, 'no_loot', False)
+    # --loot {off,files,full} → derived (loot, no_lsa) consumed by the engine
+    args.loot = args.loot_mode != "off"
+    args.no_lsa = args.loot_mode != "full"
 
     # --no-rpc implies no credguard and no validate_creds (they require RPC)
     if args.no_rpc:
@@ -1014,9 +1010,9 @@ def validate_args(args):
         elif not no_lsa:
             print("[*] Credential extraction enabled: LSA secrets (registry-only) + DPAPI collection")
             print("[*] DPAPI system key will be extracted automatically from LSA — no manual step needed")
-            print("[*] Use --no-loot to disable all extraction, --no-lsa to disable just LSA")
+            print("[*] Use --loot off to disable all extraction, --loot files to skip just LSA")
         else:
-            print("[*] DPAPI credential collection enabled (LSA extraction disabled via --no-lsa)")
+            print("[*] DPAPI credential collection enabled (LSA extraction disabled via --loot files)")
             print("[!] Without LSA extraction, provide --dpapi-key manually for decryption")
             print("[!] Obtain dpapi_userkey with: nxc smb <target> -u <user> -p <pass> --lsa")
         print()

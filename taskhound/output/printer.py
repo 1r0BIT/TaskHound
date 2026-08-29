@@ -414,7 +414,7 @@ def _format_gmsa_hint(is_gmsa: bool, is_msa: bool, heuristic: bool = False) -> s
         account_type = "Service Account"
 
     hint = f"{account_type} - credentials stored in LSA secrets, not DPAPI."
-    hint += " Run without --no-lsa to extract NTLM hash automatically."
+    hint += " Run with --loot full to extract NTLM hash automatically."
 
     if heuristic:
         hint += " (detected by $ suffix heuristic)"
