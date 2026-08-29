@@ -275,13 +275,9 @@ def load_config() -> dict[str, Any]:
 
     # BloodHound OpenGraph
     bhog = bh.get("opengraph", {})
-    if "enabled" in bhog:
-        defaults["bh_opengraph"] = bhog["enabled"]
-    # Note: output_dir is deprecated - OpenGraph now uses {output_dir}/opengraph/
-    if "no_upload" in bhog:
-        defaults["bh_no_upload"] = bhog["no_upload"]
-    # Node icons/colors are now declared in the v9 extension schema (opengraph/schema.py);
-    # the legacy icon/color/force_icon options were removed.
+    if "mode" in bhog:
+        defaults["opengraph"] = bhog["mode"]
+    # Node icons/colors are declared in the v9 extension schema (opengraph/schema.py).
     if "allow_orphans" in bhog:
         defaults["bh_allow_orphans"] = bhog["allow_orphans"]
 
@@ -507,15 +503,13 @@ def build_parser() -> argparse.ArgumentParser:
         description="Automatically generate and optionally upload OpenGraph data to BloodHound CE (BHCE ONLY)",
     )
     bhog.add_argument(
-        "--bh-opengraph",
-        action="store_true",
-        help="Generate BloodHound OpenGraph JSON files (auto-enabled if taskhound.toml has valid BHCE credentials). "
-        "Files are saved to {output_dir}/opengraph/",
-    )
-    bhog.add_argument(
-        "--bh-no-upload",
-        action="store_true",
-        help="Generate OpenGraph files but skip automatic upload to BloodHound (files still saved)",
+        "--opengraph",
+        choices=["off", "generate", "upload"],
+        default=None,
+        help="BloodHound OpenGraph delivery (default: auto — generate + upload when BHCE credentials are present). "
+        "off = never generate, even with credentials; "
+        "generate = write JSON files but skip upload; "
+        "upload = generate and upload. Files are saved to {output_dir}/opengraph/.",
     )
     bhog.add_argument(
         "--bh-allow-orphans",
@@ -819,6 +813,14 @@ def validate_args(args):
         args.include_local = True
         args.unsaved_creds = True
 
+    # --opengraph {off,generate,upload} -> engine-facing (bh_opengraph, bh_no_upload).
+    # Unset (None) preserves the auto-enable-on-credentials behavior below; "off" is a
+    # hard disable that survives auto-enable (not expressible before this flag existed).
+    _og_mode = getattr(args, "opengraph", None)
+    args.bh_opengraph = _og_mode in ("generate", "upload")
+    args.bh_no_upload = _og_mode == "generate"
+    _opengraph_off = _og_mode == "off"
+
     # Auto-enable --bh-live when any BloodHound-specific flag is set
     # This provides a better UX - users don't need to remember to add --bh-live
     if not args.bh_live:
@@ -836,8 +838,8 @@ def validate_args(args):
             print("[+] BloodHound live mode auto-enabled (BloodHound flags detected)")
 
     # Handle BloodHound OpenGraph integration auto-detection
-    # Auto-enable OpenGraph if BHCE credentials are present and user didn't explicitly disable
-    if not args.bh_opengraph:
+    # Auto-enable OpenGraph if BHCE credentials are present and user didn't force it off
+    if not args.bh_opengraph and not _opengraph_off:
         # Check if we have enough info to connect to BHCE
         has_creds = (args.bh_user and args.bh_password) or (args.bh_api_key and args.bh_api_key_id)
 
@@ -846,10 +848,10 @@ def validate_args(args):
             print("[+] BloodHound OpenGraph auto-enabled (found BHCE config)")
             if not args.bh_no_upload:
                 print(
-                    "[*] OpenGraph files will be automatically uploaded to BloodHound (use --bh-no-upload to disable)"
+                    "[*] OpenGraph files will be automatically uploaded to BloodHound (use --opengraph generate to skip upload)"
                 )
 
-    # If --bh-opengraph is explicitly set (either by user or auto-enabled above),
+    # If OpenGraph is enabled (explicitly or auto-enabled above),
     # ensure we have config data for upload
     if args.bh_opengraph:
         # Check for credentials if upload is enabled
