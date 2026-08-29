@@ -469,7 +469,8 @@ def build_parser() -> argparse.ArgumentParser:
     bh_group.add_argument(
         "--bh-live",
         action="store_true",
-        help="Use live BloodHound connection (parameters can be provided via CLI or taskhound.toml file)",
+        help="Query a live BloodHound CE instance (auto-enabled when any BloodHound credential or flag "
+        "is supplied via CLI or taskhound.toml — rarely needs to be set explicitly)",
     )
     bh_group.add_argument("--bh-user", help="BloodHound username (or set in config file)")
     bh_group.add_argument("--bh-password", help="BloodHound password (or set in config file)")
@@ -773,13 +774,8 @@ def validate_args(args):
                 print("[!] RPC operations remain disabled (LSARPC, CredGuard, cred validation)")
             print()
 
-        # LAPS requires DC IP for LDAP queries
-        if not args.dc_ip:
-            print("[!] ERROR: LAPS requires --dc-ip for LDAP queries")
-            print("[!] Specify the domain controller IP address with --dc-ip")
-            sys.exit(1)
-
         # LAPS requires domain credentials to query AD
+        # (--dc-ip is optional: the LDAP path auto-discovers the DC via DNS SRV when unset)
         if not args.domain:
             print("[!] ERROR: LAPS requires --domain for LDAP queries")
             sys.exit(1)

@@ -23,7 +23,7 @@ from .parsing import parse_mslaps_password
 
 
 def get_laps_passwords(
-    dc_ip: str,
+    dc_ip: str | None,
     domain: str,
     username: str,
     password: str | None = None,
@@ -32,6 +32,8 @@ def get_laps_passwords(
     laps_user_override: str | None = None,
     dc_host: str | None = None,
     use_cache: bool = True,
+    nameserver: str | None = None,
+    use_tcp: bool = False,
 ) -> LAPSCache:
     """
     Get LAPS passwords, checking persistent cache first.
@@ -83,11 +85,13 @@ def get_laps_passwords(
         laps_user_override=laps_user_override,
         dc_host=dc_host,
         save_to_cache=use_cache,
+        nameserver=nameserver,
+        use_tcp=use_tcp,
     )
 
 
 def query_laps_passwords(
-    dc_ip: str,
+    dc_ip: str | None,
     domain: str,
     username: str,
     password: str | None = None,
@@ -97,6 +101,8 @@ def query_laps_passwords(
     dc_host: str | None = None,
     save_to_cache: bool = True,
     decrypt_encrypted: bool = True,
+    nameserver: str | None = None,
+    use_tcp: bool = False,
 ) -> LAPSCache:
     """
     Query all LAPS passwords from Active Directory.
@@ -137,6 +143,8 @@ def query_laps_passwords(
             hashes=hashes,
             kerberos=kerberos,
             dc_host=dc_host,
+            nameserver=nameserver,
+            use_tcp=use_tcp,
         )
     except LAPSConnectionError_Base as e:
         # Re-raise with LAPS-specific exception for API consistency

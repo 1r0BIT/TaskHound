@@ -852,6 +852,8 @@ This scan involves:
                 kerberos=args.kerberos,
                 laps_user_override=args.laps_user,
                 use_cache=not args.no_cache,
+                nameserver=args.nameserver,
+                use_tcp=args.dns_tcp,
             )
             stats = laps_cache.get_statistics()
             good(f"LAPS: Loaded {stats['usable']} usable passwords ({stats['mslaps']} Windows LAPS, {stats['legacy']} Legacy LAPS)")
