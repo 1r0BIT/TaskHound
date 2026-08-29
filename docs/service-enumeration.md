@@ -76,7 +76,7 @@ taskhound -u cloud.strife -p 'Buster$word97!' -d shinra.local -t reactor01.shinr
 
 # Services + BloodHound integration for classification
 taskhound -u cloud.strife -p 'Buster$word97!' -d shinra.local -t reactor01.shinra.local --services \
-  --bh-live --bhce --bh-api-key-id KEYID --bh-api-key SECRET
+  --bh-live --bh-api-key-id KEYID --bh-api-key SECRET
 
 # Services + credential extraction (LSA secrets for service passwords)
 taskhound -u cloud.strife -p 'Buster$word97!' -d shinra.local -t reactor01.shinra.local --services

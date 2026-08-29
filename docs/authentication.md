@@ -102,7 +102,7 @@ Sometimes the account you're scanning with doesn't have the best LDAP access for
 
 ```bash
 taskhound -u cloud.strife -p 'Buster$word97!' -d shinra.local -t reactor01.shinra.local \
-  --ldap-user svc_materia --ldap-password 'LdapPass!456'
+  --ldap-creds 'svc_materia:LdapPass!456'
 ```
 
 This uses `cloud.strife` for SMB connections to targets but `svc_materia` for all LDAP/GC SID resolution queries. Niche, but it comes up.
@@ -116,7 +116,7 @@ TaskHound validates your credentials before scanning any targets. This exists to
 During initialization (before any targets are touched), TaskHound makes:
 
 1. **One SMB authentication attempt** against `--dc-ip` (or the first target if no DC is specified) using your main credentials
-2. **One LDAP bind attempt** against the DC using your dedicated LDAP credentials (only if `--ldap-user` or `--ldap-domain` is specified separately from main auth)
+2. **One LDAP bind attempt** against the DC using your dedicated LDAP credentials (only if `--ldap-creds` is specified separately from main auth)
 
 If either check detects an authentication failure (`STATUS_LOGON_FAILURE`, `STATUS_ACCOUNT_LOCKED_OUT`, `STATUS_PASSWORD_EXPIRED`, Kerberos pre-auth failures, LDAP `invalidCredentials`, etc.), the tool **hard-aborts immediately** with a clear error message. No targets are scanned. No further authentication attempts are made.
 

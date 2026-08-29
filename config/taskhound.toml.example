@@ -33,16 +33,15 @@
 # include_ms = false  # Include tasks in \Microsoft folder
 # include_all = false  # Include ALL tasks (very slow, includes everything)
 # unsaved_creds = true
-# credguard_detect = false
-# bh_data = "path/to/data.json"
+# bh_data = "path/to/data.json"  # Offline high-value/tier-0 import (BHCE JSON export, JSON array, or CSV)
 
 [opsec]
-# OPSEC (Operational Security) settings
-# Controls which network protocols are used during scans
-# enabled = false  # Enable full OPSEC mode (equivalent to --opsec CLI flag)
-                   # Sets no_ldap, no_rpc to true and threads to 1 (sequential)
-# no_ldap = false  # Disable LDAP operations (SID resolution, GC queries, domain SID prefetch)
-# no_rpc = false   # Disable RPC operations (LSARPC SID lookup, CredGuard detection, credential validation)
+# OPSEC (Operational Security) settings.
+# enabled = false           # Full OPSEC preset (== --opsec): disables ldap,rpc,credguard,validate-creds,
+#                           # forces --loot off and sequential scanning (threads = 1).
+# disable = ["ldap", "rpc"] # Disable subsystems by default (same tokens as --disable). Tokens:
+#                           # ldap, rpc, credguard, validate-creds, backup, confirm, preflight, cache, summary
+# enable  = ["ldap"]        # Re-enable subsystems (overrides `disable` above and the --opsec preset).
 #
 # Protocol Impact:
 #   - SMB: Always used for task enumeration (cannot be disabled)
@@ -53,28 +52,22 @@
 #   - Task Scheduler RPC (SMB named pipe): Credential validation
 #
 # SID Resolution Chain:
-#   Default:     BloodHound → Cache → LSARPC → LDAP → GC
-#   --no-ldap:   BloodHound → Cache → LSARPC
-#   --no-rpc:    BloodHound → Cache → LDAP → GC
-#   --opsec:     BloodHound → Cache (only)
+#   Default:         BloodHound → Cache → LSARPC → LDAP → GC
+#   --disable ldap:  BloodHound → Cache → LSARPC
+#   --disable rpc:   BloodHound → Cache → LDAP → GC
+#   --opsec:         BloodHound → Cache (only)
 
 [cache]
 # Caching options for SID resolution, BloodHound queries, and LAPS credentials
-# enabled = true
 # ttl = 86400  # 24 hours in seconds (applies to all cached data)
 # file = "~/.taskhound/cache.db"  # SQLite cache file location
+# Disable caching with --disable cache (or [opsec] disable = ["cache"]).
 
 [laps]
 # LAPS (Local Administrator Password Solution) settings
 # enabled = false  # Enable LAPS authentication mode
 # user = "Administrator"  # Override local admin username (default: from msLAPS-Password JSON or 'Administrator')
 # force = false  # Force LAPS usage even in OPSEC mode
-
-[credential_validation]
-# Credential Validation via Task Scheduler RPC
-# Queries task execution history to determine if stored passwords are valid
-# WARNING: Creates additional RPC traffic - may be detectable
-# enabled = false
 
 [bloodhound]
 # BloodHound connection settings
@@ -85,21 +78,18 @@ connector = "http://127.0.0.1:8080"
 # api_key = "key_id"
 # api_key_id = "key_secret"
 timeout = 120
-type = "bhce" # or "legacy"
 # save_file = "bh_queries.json"
 
 [bloodhound.opengraph]
 # OpenGraph generation settings
 # Files are saved to {output_dir}/opengraph/ (uses main --output-dir)
-enabled = true
-no_upload = false
+# mode = "upload"  # Delivery: off | generate | upload (== --opengraph). Default: auto (upload when BHCE creds present).
 # Node icons/colors are declared in the v9 extension schema (auto-installed on upload);
 # the legacy icon/color/force_icon options were removed.
 # allow_orphans = false  # Create edges even when nodes are missing
 
 [ldap]
-# LDAP SID resolution settings
-# no_ldap = false
+# LDAP SID resolution settings (alternative creds; on the CLI use --ldap-creds 'DOMAIN/USER:PASS')
 # user = "svc_ldap"
 # password = "password"
 # hashes = "LM:NT"
@@ -116,11 +106,9 @@ no_upload = false
 # Output formats and directory structure
 # formats = ["plain"]  # Output formats: plain, json, csv, html (comma-separated in CLI: -o plain,json,html)
 # dir = "./output"     # Base output directory (default: ./output)
-# no_backup = false    # Disable raw XML backup collection (backup is ON by default)
-# no_summary = false   # Disable summary output
 # debug = false
 # verbose = false
-# no_confirm = false  # Skip confirmation prompts for noisy operations (useful for automation/CI)
+# Disable backup / summary / confirmation prompts via --disable backup,summary,confirm
 #
 # Directory structure created:
 #   ./output/
@@ -133,9 +121,9 @@ no_upload = false
 #   │   └── taskhound_results.csv
 #   ├── html/            # HTML report (if 'html' in formats)
 #   │   └── taskhound_report.html
-#   └── raw_backups/     # Raw XML backups (unless --no-backup)
+#   └── raw_backups/     # Raw XML backups (unless --disable backup)
 #       └── <host>/
 #           ├── tasks/*.xml
-#           └── dpapi_loot/   # DPAPI files (with --loot)
+#           └── dpapi_loot/   # DPAPI files (with --loot files|full)
 #               ├── masterkeys/
 #               └── credentials/

@@ -14,7 +14,7 @@ out to nxc or secretsdump as a separate step.
 1. **LSA secret extraction** -- pulls service account passwords and DPAPI keys from the registry
 2. **DPAPI credential collection** -- downloads encrypted credential blobs from task XML data
 
-Disable everything with `--no-loot`. Disable just LSA with `--no-lsa`. There is no
+Disable everything with `--loot off`. Disable just LSA with `--loot files`. There is no
 flag to disable just DPAPI collection without also disabling LSA, because that seemed
 like an edge case nobody would actually want.
 
@@ -56,10 +56,10 @@ run `nxc --lsa` separately, copy the hex key, and pass `--dpapi-key`. Now it jus
 
 ```bash
 # Disable LSA extraction specifically (still collect DPAPI blobs)
-taskhound -u cloud.strife -p 'Buster$word97!' -d shinra.local -t reactor01.shinra.local --no-lsa
+taskhound -u cloud.strife -p 'Buster$word97!' -d shinra.local -t reactor01.shinra.local --loot files
 
 # Disable all credential extraction
-taskhound -u cloud.strife -p 'Buster$word97!' -d shinra.local -t reactor01.shinra.local --no-loot
+taskhound -u cloud.strife -p 'Buster$word97!' -d shinra.local -t reactor01.shinra.local --loot off
 ```
 
 ## DPAPI Credential Extraction
@@ -97,7 +97,7 @@ Don't have the DPAPI key yet? TaskHound still collects the encrypted blobs:
 
 ```bash
 # Collect blobs without decryption (no LSA, no manual key)
-taskhound -u cloud.strife -p 'Buster$word97!' -d shinra.local -t reactor01.shinra.local --no-lsa
+taskhound -u cloud.strife -p 'Buster$word97!' -d shinra.local -t reactor01.shinra.local --loot files
 
 # Later, decrypt offline with the key
 taskhound --offline ./loot/ --dpapi-key 0x51e43225...
@@ -137,7 +137,7 @@ its trigger, or missing `SeBatchLogonRight`. The password could still be perfect
 ### Disable it
 
 ```bash
-taskhound -u cloud.strife -p 'Buster$word97!' -d shinra.local -t reactor01.shinra.local --no-validate-creds
+taskhound -u cloud.strife -p 'Buster$word97!' -d shinra.local -t reactor01.shinra.local --disable validate-creds
 ```
 
 This skips the Task Scheduler RPC queries, which reduces noise but means you lose the

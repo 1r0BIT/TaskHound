@@ -85,7 +85,7 @@ The README used to be 750 lines. It was getting out of hand. Here's where everyt
 | [Authentication](docs/authentication.md) | Password, NTLM hash, Kerberos, AES keys, LAPS |
 | [Service Enumeration](docs/service-enumeration.md) | `--services` flag, SVCCTL, gMSA detection, classification |
 | [BloodHound Integration](docs/bloodhound-integration.md) | BHCE setup, OpenGraph nodes/edges, Cypher queries |
-| [Loot & Credentials](docs/loot-and-credentials.md) | LSA extraction, DPAPI, `--loot`, `--no-lsa`, credential validation |
+| [Loot & Credentials](docs/loot-and-credentials.md) | LSA extraction, DPAPI, `--loot`, `--loot files`, credential validation |
 | [Output Formats](docs/output-formats.md) | Plain/JSON/CSV/HTML, directory structure |
 | [OPSEC](docs/opsec.md) | Detection surface, `--opsec`, per-protocol disable flags |
 | [Configuration](docs/configuration.md) | TOML config files, precedence, environment variables |

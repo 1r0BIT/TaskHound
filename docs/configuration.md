@@ -31,16 +31,14 @@ live = true
 connector = "http://127.0.0.1:8080"
 api_key = "${BH_API_KEY}"          # Env var expansion
 api_key_id = "${BH_API_KEY_ID}"    # Env var expansion
-type = "bhce"
 
 [bloodhound.opengraph]
-enabled = true
+mode = "upload"   # off | generate | upload
 
 [laps]
 enabled = true
 
 [cache]
-enabled = true
 ttl = 86400  # 24 hours
 ```
 
@@ -75,10 +73,10 @@ This is marginally better than plaintext in a file. Not great, but better. For p
 | `[authentication]` | Username, domain, password, hashes, kerberos, AES key |
 | `[target]` | DC IP, nameserver, threads, timeout, rate limiting, jitter |
 | `[scanning]` | Offline mode, include/exclude filters, credential guard detection |
-| `[opsec]` | Protocol restrictions (no_ldap, no_rpc), full OPSEC toggle |
+| `[opsec]` | Subsystem disable/enable lists, full OPSEC toggle |
 | `[cache]` | SQLite cache settings, TTL |
 | `[laps]` | LAPS toggle, custom admin username, force flag |
-| `[bloodhound]` | Connection details, type (bhce/legacy), OpenGraph settings |
+| `[bloodhound]` | Connection details and OpenGraph settings |
 | `[ldap]` | Separate LDAP creds, tier-0 detection, Global Catalog server |
 | `[dpapi]` | DPAPI loot toggle, DPAPI_SYSTEM key |
 | `[output]` | Formats, directory, backup toggle, verbosity |

@@ -12,13 +12,13 @@ backends together.
 
 ## Live connection setup
 
-TaskHound supports three BloodHound backends. Pick one.
+TaskHound connects to BloodHound Community Edition (BHCE) over its REST API. Two auth options:
 
 ### BloodHound Community Edition (BHCE) with API key (recommended)
 
 ```bash
 taskhound -u cloud.strife -p 'Buster$word97!' -d shinra.local -t reactor01.shinra.local \
-  --bh-live --bhce \
+  --bh-live \
   --bh-connector http://127.0.0.1:8080 \
   --bh-api-key-id YOUR_KEY_ID \
   --bh-api-key YOUR_API_KEY
@@ -28,26 +28,16 @@ taskhound -u cloud.strife -p 'Buster$word97!' -d shinra.local -t reactor01.shinr
 
 ```bash
 taskhound -u cloud.strife -p 'Buster$word97!' -d shinra.local -t reactor01.shinra.local \
-  --bh-live --bhce \
+  --bh-live \
   --bh-connector http://127.0.0.1:8080 \
   --bh-user admin@bh.local --bh-password 'BHpassword'
-```
-
-### Legacy BloodHound (Neo4j)
-
-```bash
-taskhound -u cloud.strife -p 'Buster$word97!' -d shinra.local -t reactor01.shinra.local \
-  --bh-live --legacy \
-  --bh-connector bolt://neo4j.local:7687 \
-  --bh-user neo4j --bh-password 'neo4jpass'
 ```
 
 Or put all of this in `taskhound.toml` and never type it again:
 
 ```toml
 [bloodhound]
-type = "bhce"
-url = "http://127.0.0.1:8080"
+connector = "http://127.0.0.1:8080"
 api_key_id = "YOUR_KEY_ID"
 api_key = "YOUR_API_KEY"
 ```
@@ -58,8 +48,7 @@ TaskHound uses whichever data source is available, in order of preference:
 
 | Method | Source | What it checks | Requires |
 |--------|--------|---------------|----------|
-| BHCE API | BloodHound CE | `is_tier_zero` property, admin tier assignments | `--bh-live --bhce` |
-| Legacy Neo4j | BloodHound Legacy | Cypher query for HVT-tagged nodes | `--bh-live --legacy` |
+| BHCE API | BloodHound CE | `is_tier_zero` property, admin tier assignments | `--bh-live` |
 | LDAP | Domain Controller | Group membership (Domain Admins, Enterprise Admins, etc.) | LDAP access (default) |
 | Built-in | Hardcoded SIDs | Well-known admin group RIDs (-500, -512, -519, etc.) | Nothing |
 
@@ -71,7 +60,7 @@ The built-in SID check is the last resort and only catches the obvious stuff.
 Don't have a live BloodHound instance? You can export high-value targets and feed them in:
 
 ```bash
-# From BHCE or Legacy, export HVT list to CSV/JSON, then:
+# Export the HVT list from BloodHound CE to CSV/JSON, then:
 taskhound -u cloud.strife -p 'Buster$word97!' -d shinra.local -t reactor01.shinra.local \
   --bh-data ./hvt_export.csv
 ```
@@ -81,12 +70,6 @@ taskhound -u cloud.strife -p 'Buster$word97!' -d shinra.local -t reactor01.shinr
 **BHCE (API v2):**
 ```cypher
 MATCH (n) WHERE n.system_tags CONTAINS "admin_tier_0"
-RETURN n.name AS name, n.objectid AS objectid, labels(n) AS type
-```
-
-**Legacy (Neo4j):**
-```cypher
-MATCH (n {highvalue: true})
 RETURN n.name AS name, n.objectid AS objectid, labels(n) AS type
 ```
 
@@ -128,13 +111,13 @@ This keeps the graph clean and lets you ingest them independently.
 ```bash
 # Generate OpenGraph files (auto-uploads to BHCE if connected)
 taskhound -u cloud.strife -p 'Buster$word97!' -d shinra.local -t reactor01.shinra.local \
-  --bh-live --bhce --bh-opengraph \
+  --bh-live --opengraph upload \
   --bh-connector http://127.0.0.1:8080 \
   --bh-api-key-id KEYID --bh-api-key SECRET
 
 # Generate without auto-upload
 taskhound -u cloud.strife -p 'Buster$word97!' -d shinra.local -t reactor01.shinra.local \
-  --bh-live --bhce --bh-opengraph --bh-no-upload
+  --bh-live --opengraph generate
 
 # Upload a previously generated file manually
 # (use the BHCE API or the BH UI file upload)
@@ -200,10 +183,7 @@ An editable [arrows.app](https://arrows.app) version is available at
 
 ## Limitations
 
-- OpenGraph is BHCE-only. Legacy BloodHound (Neo4j) does not support custom node types.
-  If you're still on Legacy, you get tier-0 detection and HVT enrichment, but no graph
-  visualization. Time to upgrade, probably.
+- OpenGraph requires BloodHound CE (the legacy Neo4j backend was removed in v2.0.0).
 - OpenGraph upload requires API key or password auth to BHCE. The upload happens
-  automatically unless you pass `--bh-no-upload`.
-- The `--bh-timeout` flag exists because some BloodHound instances are... slow. Default
-  is usually fine.
+  automatically unless you pass `--opengraph generate`.
+- Slow BloodHound instance? Raise the timeout in `taskhound.toml` (`[bloodhound] timeout = 300`).

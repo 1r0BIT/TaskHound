@@ -20,7 +20,7 @@ Represents a Windows scheduled task discovered on a remote host via SMB share cr
 principal, logon type, command line, trigger schedule, and credential storage hints.
 
 A TH_ScheduledTask node appears in BloodHound when TaskHound processes a target with
-`--bh-opengraph` enabled. Tasks running as local system accounts (NT AUTHORITY\SYSTEM,
+`--opengraph upload` enabled. Tasks running as local system accounts (NT AUTHORITY\SYSTEM,
 LOCAL SERVICE, NETWORK SERVICE) are excluded from the graph -- only tasks running as
 domain principals generate nodes and edges.
 
@@ -104,7 +104,7 @@ the recovered password enables lateral movement to HOST-B.
   (Event ID 4624, Logon Type 3). This is indistinguishable from normal file
   server traffic in most environments.
 - LSARPC SID resolution (named pipe `\pipe\lsarpc`) may trigger alerts in
-  environments monitoring named pipe access. Disable with `--no-rpc`.
+  environments monitoring named pipe access. Disable with `--disable rpc`.
 - See [opsec.md](opsec.md) for the full protocol impact table.
 
 **Detection when abusing extracted credentials**:
@@ -386,7 +386,7 @@ This edge represents a direct credential recovery opportunity:
 
 - DPAPI extraction (`--loot`) accesses files under `C$\Windows\System32\config\
   systemprofile\` which may trigger file access alerts
-- LSA extraction (part of `--loot`, disable with `--no-lsa`) accesses the SECURITY registry hive -- see
+- LSA extraction (part of `--loot`, disable with `--loot files`) accesses the SECURITY registry hive -- see
   [opsec.md](opsec.md#lsa-secret-extraction)
 
 #### References

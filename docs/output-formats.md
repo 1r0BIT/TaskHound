@@ -41,7 +41,7 @@ All output goes under `--output-dir` (default: `./output`), organized by format:
 │   └── taskhound_services.csv      # Only when --services is used
 ├── html/
 │   └── taskhound_report.html
-└── raw_backups/                     # Unless --no-backup
+└── raw_backups/                     # Unless --disable backup
     └── <host>/
         ├── tasks/*.xml
         └── dpapi_loot/              # With --loot
@@ -79,7 +79,7 @@ It's not going to win any design awards, but it's functional and you can hand it
 
 ## Raw Backups
 
-By default (unless you pass `--no-backup`), TaskHound saves the raw XML files it pulled from each host. This is useful for:
+By default (unless you pass `--disable backup`), TaskHound saves the raw XML files it pulled from each host. This is useful for:
 
 - Offline re-analysis later without touching the network again
 - Evidence preservation for reports
@@ -87,4 +87,4 @@ By default (unless you pass `--no-backup`), TaskHound saves the raw XML files it
 
 If you used `--loot` for DPAPI credential extraction, the raw DPAPI blobs (masterkeys and credential files) are saved alongside the XMLs.
 
-The backup collection happens regardless of which output formats you chose. It's a separate thing. Disable it with `--no-backup` if you don't want raw files cluttering your output directory.
+The backup collection happens regardless of which output formats you chose. It's a separate thing. Disable it with `--disable backup` if you don't want raw files cluttering your output directory.

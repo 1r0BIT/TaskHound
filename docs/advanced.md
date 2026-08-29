@@ -28,7 +28,7 @@ For extra stealth (or if your SOC is jumpy), add jitter. This only applies in se
 --threads 1 --jitter 5
 ```
 
-Or just use `--opsec` which bundles all the quiet options together: `--no-ldap --no-rpc --no-loot --no-credguard --no-validate-creds --threads 1`. Combine with `--jitter` if you're feeling particularly paranoid.
+Or just use `--opsec` which bundles all the quiet options together: `--disable ldap,rpc,credguard,validate-creds --loot off --threads 1`. Combine with `--jitter` if you're feeling particularly paranoid.
 
 ## Auto-Target Discovery
 
@@ -89,7 +89,7 @@ Most SIDs resolve at tier 0 or 1 after the first run. The cache makes repeat sca
 Sometimes your scanning account doesn't have LDAP access, or you want to use a different account for SID resolution:
 
 ```bash
---ldap-user lookupaccount --ldap-password 'LessPrivileged123'
+--ldap-creds 'lookupaccount:LessPrivileged123'
 ```
 
 This only affects LDAP-based SID resolution (tiers 4 and 5). SMB auth still uses the main credentials.
@@ -103,11 +103,10 @@ Tier 5 kicks in for SIDs from trusted domains. TaskHound auto-discovers the GC s
 SID resolution results are cached in a local SQLite database. This is more important than it sounds -- a 500-host scan can generate thousands of SID lookups, and hitting LDAP/LSARPC for each one is slow and noisy.
 
 ```bash
-# Default: 24-hour TTL
---cache-ttl 86400
+# Cache TTL is config-file only now: [cache] ttl = 86400 in taskhound.toml (default 24h)
 
 # Disable caching entirely (for when you suspect stale data)
---no-cache
+--disable cache
 
 # Nuke the cache and start fresh
 --clear-cache
