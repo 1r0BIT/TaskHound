@@ -694,7 +694,7 @@ This scan involves:
 
     # Initialize Cache
     cache_file = Path(args.cache_file) if args.cache_file else None
-    cache = init_cache(ttl_hours=args.cache_ttl / 3600, enabled=not args.no_cache, cache_file=cache_file)
+    cache = init_cache(ttl_hours=getattr(args, "cache_ttl", 86400) / 3600, enabled=not args.no_cache, cache_file=cache_file)
     if args.clear_cache:
         cache.invalidate()
         info("Cache cleared")

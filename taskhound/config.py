@@ -488,12 +488,6 @@ def build_parser() -> argparse.ArgumentParser:
         "Examples: localhost, http://localhost:8080, https://bh.domain.com. "
         "If no protocol is specified, defaults to http://.",
     )
-    bh_group.add_argument(
-        "--bh-timeout",
-        type=int,
-        default=120,
-        help="Timeout in seconds for BloodHound API queries (default: 120). Increase for large environments.",
-    )
 
     bh_group.add_argument("--bh-save", help="Save BloodHound query results to file (or set save_file in config)")
 
@@ -640,9 +634,6 @@ def build_parser() -> argparse.ArgumentParser:
 
     # Cache options
     cache_group = ap.add_argument_group("Cache options")
-    cache_group.add_argument(
-        "--cache-ttl", type=int, default=86400, help="Cache time-to-live in seconds (default: 86400 / 24h)"
-    )
     cache_group.add_argument("--no-cache", action="store_true", help="Disable caching of SID resolutions")
     cache_group.add_argument("--clear-cache", action="store_true", help="Clear the cache before running")
     cache_group.add_argument("--cache-file", help="Path to cache file (default: ~/.taskhound/cache.db)")
