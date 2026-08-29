@@ -13,48 +13,32 @@ class TestNormalizeBloodHoundConnector:
 
     def test_hostname_only_bhce(self):
         """Hostname without scheme becomes http with port 8080 for BHCE."""
-        result = normalize_bloodhound_connector("localhost", is_legacy=False)
+        result = normalize_bloodhound_connector("localhost")
         assert result == "http://localhost:8080"
 
     def test_ip_only_bhce(self):
         """IP address becomes http with port 8080 for BHCE."""
-        result = normalize_bloodhound_connector("192.0.2.54", is_legacy=False)
+        result = normalize_bloodhound_connector("192.0.2.54")
         assert result == "http://192.0.2.54:8080"
 
     def test_http_without_port_bhce(self):
         """HTTP scheme without port gets default 8080 for BHCE."""
-        result = normalize_bloodhound_connector("http://localhost", is_legacy=False)
+        result = normalize_bloodhound_connector("http://localhost")
         assert result == "http://localhost:8080"
 
     def test_https_without_port_bhce(self):
         """HTTPS scheme without port gets 443 for BHCE."""
-        result = normalize_bloodhound_connector("https://bh.domain.com", is_legacy=False)
+        result = normalize_bloodhound_connector("https://bh.domain.com")
         assert result == "https://bh.domain.com:443"
 
     def test_explicit_port_preserved_bhce(self):
         """Explicitly specified port is preserved for BHCE."""
-        result = normalize_bloodhound_connector("http://localhost:9090", is_legacy=False)
+        result = normalize_bloodhound_connector("http://localhost:9090")
         assert result == "http://localhost:9090"
 
-    def test_hostname_only_legacy(self):
-        """Hostname without scheme becomes bolt with port 7687 for legacy."""
-        result = normalize_bloodhound_connector("localhost", is_legacy=True)
-        assert result == "bolt://localhost:7687"
 
-    def test_ip_only_legacy(self):
-        """IP address becomes bolt with port 7687 for legacy."""
-        result = normalize_bloodhound_connector("192.0.2.54", is_legacy=True)
-        assert result == "bolt://192.0.2.54:7687"
 
-    def test_bolt_without_port_legacy(self):
-        """Bolt scheme without port gets default 7687 for legacy."""
-        result = normalize_bloodhound_connector("bolt://localhost", is_legacy=True)
-        assert result == "bolt://localhost:7687"
 
-    def test_explicit_port_preserved_legacy(self):
-        """Explicitly specified port is preserved for legacy."""
-        result = normalize_bloodhound_connector("bolt://neo4j.domain.com:7474", is_legacy=True)
-        assert result == "bolt://neo4j.domain.com:7474"
 
 
 class TestExtractHostFromConnector:
@@ -100,7 +84,7 @@ class TestNormalizeEdgeCases:
         """Handles empty string input."""
         # May raise or return some default
         try:
-            result = normalize_bloodhound_connector("", is_legacy=False)
+            result = normalize_bloodhound_connector("")
             # If it doesn't raise, check it returns something
             assert isinstance(result, str)
         except Exception:
@@ -108,18 +92,18 @@ class TestNormalizeEdgeCases:
 
     def test_special_characters_in_hostname(self):
         """Handles hostnames with valid special characters."""
-        result = normalize_bloodhound_connector("bh-server.corp.local", is_legacy=False)
+        result = normalize_bloodhound_connector("bh-server.corp.local")
         assert "bh-server.corp.local" in result
 
     def test_ipv4_address(self):
         """Handles IPv4 addresses correctly."""
-        result = normalize_bloodhound_connector("10.0.0.1", is_legacy=False)
+        result = normalize_bloodhound_connector("10.0.0.1")
         assert "10.0.0.1" in result
         assert ":8080" in result
 
     def test_preserves_custom_port_https(self):
         """Preserves custom port for HTTPS URLs."""
-        result = normalize_bloodhound_connector("https://bh.domain.com:9443", is_legacy=False)
+        result = normalize_bloodhound_connector("https://bh.domain.com:9443")
         assert result == "https://bh.domain.com:9443"
 
 

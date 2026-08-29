@@ -42,17 +42,7 @@ class TestNormalizeBloodHoundConnector:
 
         assert result == "http://localhost:9000"
 
-    def test_legacy_mode_uses_bolt_scheme(self):
-        """Should use bolt scheme for legacy mode"""
-        result = normalize_bloodhound_connector("localhost", is_legacy=True)
 
-        assert result == "bolt://localhost:7687"
-
-    def test_legacy_mode_preserves_bolt_port(self):
-        """Should preserve custom port in legacy mode"""
-        result = normalize_bloodhound_connector("bolt://neo4j.domain.com:7474", is_legacy=True)
-
-        assert result == "bolt://neo4j.domain.com:7474"
 
     def test_handles_fqdn(self):
         """Should handle fully qualified domain name"""

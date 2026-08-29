@@ -215,23 +215,7 @@ class TestLoadConfigBloodHound:
             config = load_config()
         assert "localhost" in config["bh_connector"]
 
-    def test_load_bh_type_bhce(self, mock_tomllib):
-        """Test loading BH type BHCE."""
-        mock_tomllib.load.return_value = {
-            "bloodhound": {"type": "bhce"}
-        }
-        with patch("builtins.open", mock_open()), patch("os.path.exists", return_value=True):
-            config = load_config()
-        assert config["bhce"] is True
 
-    def test_load_bh_type_legacy(self, mock_tomllib):
-        """Test loading BH type legacy."""
-        mock_tomllib.load.return_value = {
-            "bloodhound": {"type": "legacy"}
-        }
-        with patch("builtins.open", mock_open()), patch("os.path.exists", return_value=True):
-            config = load_config()
-        assert config["legacy"] is True
 
 
 class TestLoadConfigLDAP:

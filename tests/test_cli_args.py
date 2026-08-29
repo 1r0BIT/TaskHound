@@ -53,7 +53,7 @@ def test_help_output_includes_bloodhound():
 
         assert "--bh-live" in output, "Missing --bh-live flag"
         assert "--bh-user" in output, "Missing --bh-user flag"
-        assert "--bhce" in output, "Missing --bhce flag"
+        assert "--bh-connector" in output, "Missing --bh-connector flag"
         assert "BloodHound" in output, "Missing BloodHound section"
 
     finally:
@@ -112,7 +112,7 @@ def test_bloodhound_live_requires_user(capsys):
 
     old_argv = sys.argv
     try:
-        sys.argv = ["taskhound", "--bh-live", "--bhce"]
+        sys.argv = ["taskhound", "--bh-live"]
 
         with pytest.raises(SystemExit) as exc_info:
             cli.main()

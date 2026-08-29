@@ -24,7 +24,7 @@ class BloodHoundConfig:
     bh_password: str | None = None
     bh_api_key: str | None = None  # API key for BHCE HMAC authentication
     bh_api_key_id: str | None = None  # API key ID for BHCE HMAC authentication
-    bh_type: str | None = None  # 'bhce' or 'legacy'
+    bh_type: str | None = None  # always 'bhce' (legacy backend removed)
 
     @classmethod
     def from_args_and_config(cls, args):
@@ -54,15 +54,9 @@ class BloodHoundConfig:
             bh_api_key_id=args.bh_api_key_id,
         )
 
-        # Determine type from CLI flags if not set
+        # Only BHCE is supported (the legacy Neo4j backend was removed)
         if not config.bh_type:
-            if args.bhce:
-                config.bh_type = "bhce"
-            elif args.legacy:
-                config.bh_type = "legacy"
-            else:
-                # Default to BHCE if not specified
-                config.bh_type = "bhce"
+            config.bh_type = "bhce"
 
         return config
 

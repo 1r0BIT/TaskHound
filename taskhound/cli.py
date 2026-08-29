@@ -456,7 +456,7 @@ def _enumerate_from_bloodhound(
     )
 
     # Get base URL
-    base_url = normalize_bloodhound_connector(bh_config.bh_connector, is_legacy=False)
+    base_url = normalize_bloodhound_connector(bh_config.bh_connector)
 
     # Authenticate
     info("Auto-targets: Querying BloodHound CE...")

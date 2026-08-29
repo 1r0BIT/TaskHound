@@ -135,19 +135,7 @@ class TestFromArgsAndConfig:
         assert config.bh_api_key == "api_key_123"
         assert config.bh_api_key_id == "key_id_456"
 
-    def test_bhce_flag_sets_type(self, mock_args_minimal):
-        """bhce flag should set bh_type to 'bhce'"""
-        mock_args_minimal.bhce = True
-        config = BloodHoundConfig.from_args_and_config(mock_args_minimal)
 
-        assert config.bh_type == "bhce"
-
-    def test_legacy_flag_sets_type(self, mock_args_minimal):
-        """legacy flag should set bh_type to 'legacy'"""
-        mock_args_minimal.legacy = True
-        config = BloodHoundConfig.from_args_and_config(mock_args_minimal)
-
-        assert config.bh_type == "legacy"
 
     def test_default_type_is_bhce(self, mock_args_minimal):
         """Default type should be 'bhce' when neither flag is set"""

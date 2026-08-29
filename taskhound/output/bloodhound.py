@@ -23,28 +23,18 @@ except ImportError:
 TIMEOUT = 30
 
 
-def normalize_bloodhound_connector(connector: str, is_legacy: bool = False) -> str:
+def normalize_bloodhound_connector(connector: str) -> str:
     """
-    Normalize BloodHound connector URI to include scheme and port.
+    Normalize a BloodHound CE connector URI to include scheme and port.
 
-    Handles various input formats for both BHCE and Legacy:
-
-    BHCE (is_legacy=False):
     - localhost -> http://localhost:8080
     - 192.0.2.54 -> http://192.0.2.54:8080
     - http://localhost -> http://localhost:8080
     - https://bh.domain.com -> https://bh.domain.com:443
     - http://localhost:8080 -> http://localhost:8080 (no change)
 
-    Legacy (is_legacy=True):
-    - localhost -> bolt://localhost:7687
-    - 192.0.2.54 -> bolt://192.0.2.54:7687
-    - bolt://localhost -> bolt://localhost:7687
-    - bolt://neo4j.domain.com:7474 -> bolt://neo4j.domain.com:7474 (no change)
-
     Args:
-        connector: BloodHound connector URI in various formats
-        is_legacy: True if connecting to Legacy BloodHound (Neo4j), False for BHCE
+        connector: BloodHound CE connector URI in various formats
 
     Returns:
         Normalized URI with scheme and port
@@ -54,19 +44,13 @@ def normalize_bloodhound_connector(connector: str, is_legacy: bool = False) -> s
     # Parse the connector URI
     parsed = urlparse(connector)
 
-    # If no scheme, assume default based on type
+    # If no scheme, assume http (BHCE default)
     if not parsed.scheme:
-        # Check if it looks like just a hostname or IP
-        connector = f"bolt://{connector}" if is_legacy else f"http://{connector}"
+        connector = f"http://{connector}"
         parsed = urlparse(connector)
 
     # Determine default port based on scheme
-    if parsed.scheme == "bolt":
-        default_port = 7687
-    elif parsed.scheme == "https":
-        default_port = 443
-    else:  # http
-        default_port = 8080
+    default_port = 443 if parsed.scheme == "https" else 8080
 
     # If port is already specified, use it
     port = parsed.port or default_port
@@ -82,7 +66,7 @@ def extract_host_from_connector(connector: str) -> str:
     """
     Extract just the hostname/IP from a connector URI.
 
-    Used for legacy connectors that need just the hostname.
+    Used when only the bare hostname/IP is needed.
 
     Args:
         connector: Full connector URI (e.g., "bolt://localhost:7687", "http://bh.example.com:8080")
@@ -139,7 +123,7 @@ def upload_opengraph_batch(
     Authenticates once, installs the v9 extension schema once (so edges are traversable),
     then uploads each file sequentially. Returns a list of success booleans, one per file.
     """
-    bloodhound_url = normalize_bloodhound_connector(bloodhound_url, is_legacy=False)
+    bloodhound_url = normalize_bloodhound_connector(bloodhound_url)
 
     if not HAS_REQUESTS:
         warn("ERROR: 'requests' library not installed")

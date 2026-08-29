@@ -273,12 +273,6 @@ def load_config() -> dict[str, Any]:
     if "save_file" in bh:
         defaults["bh_save"] = bh["save_file"]
 
-    if "type" in bh:
-        if bh["type"].lower() == "bhce":
-            defaults["bhce"] = True
-        elif bh["type"].lower() == "legacy":
-            defaults["legacy"] = True
-
     # BloodHound OpenGraph
     bhog = bh.get("opengraph", {})
     if "enabled" in bhog:
@@ -455,7 +449,10 @@ def build_parser() -> argparse.ArgumentParser:
         "--disk-hostname",
         help="Override hostname detection for --offline-disk mode (default: auto-detect from SYSTEM registry)",
     )
-    scan.add_argument("--bh-data", help="Path to High Value Target export (csv/json from Neo4j)")
+    scan.add_argument(
+        "--bh-data",
+        help="Path to a high-value/tier-0 import file (BHCE JSON export, JSON array, or custom CSV/JSON list)",
+    )
 
     # Service enumeration options
     svc_group = ap.add_argument_group("Service Enumeration")
@@ -491,10 +488,9 @@ def build_parser() -> argparse.ArgumentParser:
     bh_group.add_argument(
         "--bh-connector",
         default="http://127.0.0.1:8080",
-        help="BloodHound connector URI (default: http://127.0.0.1:8080, or set in config file). "
-        "Examples: localhost, http://localhost:8080, https://bh.domain.com, bolt://neo4j.local:7687. "
-        "Supports both BHCE (http/https) and Legacy (bolt) protocols. "
-        "If no protocol specified: defaults to http:// for BHCE, bolt:// for Legacy.",
+        help="BloodHound CE connector URI (default: http://127.0.0.1:8080, or set in config file). "
+        "Examples: localhost, http://localhost:8080, https://bh.domain.com. "
+        "If no protocol is specified, defaults to http://.",
     )
     bh_group.add_argument(
         "--bh-timeout",
@@ -502,13 +498,6 @@ def build_parser() -> argparse.ArgumentParser:
         default=120,
         help="Timeout in seconds for BloodHound API queries (default: 120). Increase for large environments.",
     )
-
-    # BloodHound type selection (mutually exclusive)
-    bh_type = bh_group.add_mutually_exclusive_group()
-    bh_type.add_argument(
-        "--bhce", action="store_true", help="Use BloodHound Community Edition (or set type=bhce in config)"
-    )
-    bh_type.add_argument("--legacy", action="store_true", help="Use Legacy BloodHound (or set type=legacy in config)")
 
     bh_group.add_argument("--bh-save", help="Save BloodHound query results to file (or set save_file in config)")
 
@@ -521,7 +510,6 @@ def build_parser() -> argparse.ArgumentParser:
         "--bh-opengraph",
         action="store_true",
         help="Generate BloodHound OpenGraph JSON files (auto-enabled if taskhound.toml has valid BHCE credentials). "
-        "REQUIRES --bhce or type=bhce in config - NOT compatible with Legacy BloodHound! "
         "Files are saved to {output_dir}/opengraph/",
     )
     bhog.add_argument(
@@ -844,7 +832,6 @@ def validate_args(args):
             args.bh_api_key,
             args.bh_api_key_id,
             args.bh_opengraph,
-            getattr(args, "bhce", False),
             # Note: --bh-connector has a default, so we check if it's non-default
             args.bh_connector and args.bh_connector != "http://127.0.0.1:8080",
         ])
@@ -857,9 +844,8 @@ def validate_args(args):
     if not args.bh_opengraph:
         # Check if we have enough info to connect to BHCE
         has_creds = (args.bh_user and args.bh_password) or (args.bh_api_key and args.bh_api_key_id)
-        is_bhce = getattr(args, "bhce", False) or (not getattr(args, "legacy", False))  # Default to BHCE if not legacy
 
-        if is_bhce and has_creds and args.bh_connector:
+        if has_creds and args.bh_connector:
             args.bh_opengraph = True
             print("[+] BloodHound OpenGraph auto-enabled (found BHCE config)")
             if not args.bh_no_upload:
@@ -870,13 +856,6 @@ def validate_args(args):
     # If --bh-opengraph is explicitly set (either by user or auto-enabled above),
     # ensure we have config data for upload
     if args.bh_opengraph:
-        # Check for BHCE compatibility
-        is_legacy = getattr(args, "legacy", False)
-        if is_legacy:
-            print("[!] ERROR: OpenGraph generation is NOT compatible with Legacy BloodHound (Neo4j)")
-            print("[!] Please use --bhce or remove --legacy flag")
-            sys.exit(1)
-
         # Check for credentials if upload is enabled
         if not args.bh_no_upload:
             has_creds = (args.bh_user and args.bh_password) or (args.bh_api_key and args.bh_api_key_id)
@@ -890,7 +869,6 @@ def validate_args(args):
         has_user = args.bh_user is not None
         has_password = args.bh_password is not None
         has_api_key = args.bh_api_key is not None and args.bh_api_key_id is not None
-        has_type = args.bhce or args.legacy
 
         # Final validation - ensure all required parameters are now available
         # Either API key OR username+password required
@@ -899,12 +877,6 @@ def validate_args(args):
             print("[!]   - API key: --bh-api-key (or api_key in taskhound.toml)")
             print("[!]   - Username + password: --bh-user and --bh-password (or in taskhound.toml)")
             sys.exit(1)
-        if not has_type:
-            # Default to BHCE if not specified
-            args.bhce = True
-            has_type = True
-            from .utils.logging import status
-            status("[*] Defaulting to BloodHound Community Edition (BHCE)")
 
         if args.bh_data:
             print("[!] ERROR: Cannot use both --bh-live and --bh-data simultaneously")
