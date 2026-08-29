@@ -173,9 +173,8 @@ def test_offline_mode_no_nameError_on_service_rows(tmp_path):
         sys.argv = [
             "taskhound",
             "--offline", str(offline_dir),
-            "--no-ldap",
             "--opsec",
-            "--no-confirm",
+            "--disable", "ldap,confirm",
         ]
 
         with patch.object(cli, "process_offline_directory", return_value=[]), \

@@ -648,18 +648,18 @@ This scan involves:
 
 [dim]To reduce noise:[/]
   [green]--loot files[/]   Collect DPAPI blobs but skip LSA extraction (most noisy)
-  [green]--no-credguard[/]  Skip Credential Guard detection
+  [green]--disable credguard[/]  Skip Credential Guard detection
   [green]--loot off[/]      Skip all credential extraction
   [green]--opsec[/]         Disable all noisy operations at once
 
 [dim]To skip this prompt in the future:[/]
-  [green]--no-confirm[/]    Accept warnings automatically"""
+  [green]--disable confirm[/] Accept warnings automatically"""
 
         console.print(Panel(warning_text, title="[bold yellow]⚠ OPSEC Warning[/]", border_style="yellow"))
         console.print()
         try:
             if not Confirm.ask("[yellow]Are you an adult?[/]", default=False):
-                console.print("[blue][*][/] Aborted. Re-run with --no-credguard or --opsec for stealth mode.")
+                console.print("[blue][*][/] Aborted. Re-run with --disable credguard or --opsec for stealth mode.")
                 sys.exit(0)
             console.print()  # Blank line after confirmation
         except (KeyboardInterrupt, EOFError):

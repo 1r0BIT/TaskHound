@@ -1,4 +1,5 @@
 import argparse
+import difflib
 import os
 import subprocess
 import sys
@@ -11,6 +12,36 @@ from rich.table import Table
 from rich_argparse import RichHelpFormatter
 
 from .utils.helpers import is_ipv4
+
+# Subsystems that --disable/--enable and the --opsec preset toggle. Each maps 1:1
+# to a derived engine flag in validate_args().
+SUBSYSTEMS = ("ldap", "rpc", "credguard", "validate-creds", "backup", "confirm", "preflight", "cache", "summary")
+# Subsystems the --opsec preset turns off (plus threads=1 and --loot off, handled inline).
+OPSEC_DISABLE = ("ldap", "rpc", "credguard", "validate-creds")
+
+
+def _parse_subsystems(value, flag: str) -> list[str]:
+    """Parse a --disable/--enable value (comma-separated string or list) into validated tokens.
+
+    Hard-errors on an unknown token with a did-you-mean suggestion — a silently ignored
+    '--disable ldpa' would be an OPSEC footgun.
+    """
+    if not value:
+        return []
+    items = value.split(",") if isinstance(value, str) else value
+    out = []
+    for part in items:
+        tok = str(part).strip().lower()
+        if not tok:
+            continue
+        if tok not in SUBSYSTEMS:
+            near = difflib.get_close_matches(tok, SUBSYSTEMS, n=1)
+            hint = f" (did you mean '{near[0]}'?)" if near else ""
+            print(f"[!] ERROR: unknown subsystem '{tok}' for {flag}{hint}")
+            print(f"[!] Valid subsystems: {', '.join(SUBSYSTEMS)}")
+            sys.exit(1)
+        out.append(tok)
+    return out
 
 
 class TableRichHelpFormatter(RichHelpFormatter):
@@ -210,26 +241,22 @@ def load_config() -> dict[str, Any]:
         defaults["include_ms"] = scan["include_ms"]
     if "include_all" in scan:
         defaults["include_all"] = scan["include_all"]
-    if "credguard_detect" in scan:
-        defaults["credguard_detect"] = scan["credguard_detect"]
     if "bh_data" in scan:
         defaults["bh_data"] = scan["bh_data"]
 
-    # OPSEC settings - granular control over noisy operations
+    # OPSEC settings - subsystem disable/enable lists (tokens: see SUBSYSTEMS)
     opsec_section = config_data.get("opsec", {})
     if "enabled" in opsec_section:
         defaults["opsec"] = opsec_section["enabled"]
-    if "no_ldap" in opsec_section:
-        defaults["no_ldap"] = opsec_section["no_ldap"]
-    if "no_rpc" in opsec_section:
-        defaults["no_rpc"] = opsec_section["no_rpc"]
+    if "disable" in opsec_section:
+        defaults["config_disable"] = opsec_section["disable"]
+    if "enable" in opsec_section:
+        defaults["config_enable"] = opsec_section["enable"]
 
     # Cache
     cache = config_data.get("cache", {})
     if "ttl" in cache:
         defaults["cache_ttl"] = cache["ttl"]
-    if "enabled" in cache:
-        defaults["no_cache"] = not cache["enabled"]
     if "file" in cache:
         defaults["cache_file"] = cache["file"]
 
@@ -241,11 +268,6 @@ def load_config() -> dict[str, Any]:
         defaults["laps_user"] = laps["user"]
     if "force" in laps:
         defaults["force_laps"] = laps["force"]
-
-    # Credential Validation
-    cred_validation = config_data.get("credential_validation", {})
-    if "enabled" in cred_validation:
-        defaults["validate_creds"] = cred_validation["enabled"]
 
     # DPAPI
     dpapi = config_data.get("dpapi", {})
@@ -283,8 +305,6 @@ def load_config() -> dict[str, Any]:
 
     # LDAP
     ldap = config_data.get("ldap", {})
-    if "no_ldap" in ldap:
-        defaults["no_ldap"] = ldap["no_ldap"]
     if "user" in ldap:
         defaults["ldap_user"] = ldap["user"]
     if "password" in ldap:
@@ -305,16 +325,10 @@ def load_config() -> dict[str, Any]:
         defaults["output"] = ",".join(output["formats"])
     if "dir" in output:
         defaults["output_dir"] = output["dir"]
-    if "no_backup" in output:
-        defaults["no_backup"] = output["no_backup"]
-    if "no_summary" in output:
-        defaults["no_summary"] = output["no_summary"]
     if "debug" in output:
         defaults["debug"] = output["debug"]
     if "verbose" in output:
         defaults["verbose"] = output["verbose"]
-    if "no_confirm" in output:
-        defaults["no_confirm"] = output["no_confirm"]
 
     return defaults
 
@@ -439,7 +453,7 @@ def build_parser() -> argparse.ArgumentParser:
     scan.add_argument(
         "--offline-disk",
         help="Offline disk mode: collect and analyze from mounted Windows filesystem (VHDX, forensic image). "
-        "Point to the mount root (e.g., /mnt/vhdx). Creates TaskHound-compatible backup by default (use --no-backup to disable).",
+        "Point to the mount root (e.g., /mnt/vhdx). Creates TaskHound-compatible backup by default (use --disable backup).",
     )
     scan.add_argument(
         "--disk-hostname",
@@ -515,15 +529,18 @@ def build_parser() -> argparse.ArgumentParser:
     scan.add_argument(
         "--opsec",
         action="store_true",
-        help="OPSEC safe mode: Disables noisy operations. Equivalent to --no-ldap --no-rpc --loot off --no-credguard --no-validate-creds --threads 1. "
-        "Forces sequential scanning and limits SID resolution to BloodHound data and local cache only. "
-        "Tip: Combine with --jitter for randomized timing between hosts.",
+        help="OPSEC preset: disable ldap,rpc,credguard,validate-creds + --loot off + sequential scanning (--threads 1). "
+        "Layer --enable to re-enable a specific subsystem (e.g. --opsec --enable ldap). "
+        "Tip: combine with --jitter for randomized timing between hosts.",
     )
     scan.add_argument(
-        "--no-rpc",
-        action="store_true",
-        help="Disable RPC operations (LSARPC SID lookup). Does not affect SMB task enumeration. "
-        "Note: Also disables Credential Guard detection and credential validation (which require RPC).",
+        "--disable",
+        help="Disable subsystems (comma-separated). Choices: " + ", ".join(SUBSYSTEMS) + ". "
+        "e.g. --disable ldap,rpc to suppress LDAP SID resolution and RPC operations.",
+    )
+    scan.add_argument(
+        "--enable",
+        help="Re-enable subsystems disabled by config file or the --opsec preset (comma-separated; same choices as --disable).",
     )
     scan.add_argument(
         "--include-ms", action="store_true", help="Also include \\Microsoft scheduled tasks (WARNING: very slow)"
@@ -542,16 +559,6 @@ def build_parser() -> argparse.ArgumentParser:
         "--unsaved-creds",
         action="store_true",
         help="Show scheduled tasks that do not store credentials (unsaved credentials)",
-    )
-    scan.add_argument(
-        "--no-credguard",
-        action="store_true",
-        help="Disable Credential Guard detection via remote registry. Reduces RPC traffic.",
-    )
-    scan.add_argument(
-        "--no-validate-creds",
-        action="store_true",
-        help="Disable credential validation via Task Scheduler RPC. Reduces RPC traffic.",
     )
 
     # DPAPI decryption options
@@ -578,11 +585,6 @@ def build_parser() -> argparse.ArgumentParser:
         description='Alternative credentials for SID lookups. Useful with local admin access (domain=".") or when using different privilege levels. Supports both plaintext passwords and NTLM hashes.',
     )
     ldap.add_argument(
-        "--no-ldap",
-        action="store_true",
-        help="Disable LDAP queries for SID resolution (improves OPSEC but reduces user-friendliness)",
-    )
-    ldap.add_argument(
         "--ldap-creds",
         help="Alternative credentials for SID lookups as '[DOMAIN/]USER[:PASSWORD]' (impacket-style). "
         "Omit any part to inherit it from the primary auth (e.g. 'corp.local/' overrides only the domain). "
@@ -603,7 +605,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="Fallback for bare-username RunAs values (no DOMAIN\\ prefix, no UPN @). Online "
         "scans already resolve bare names to a domain SID via LDAP; this flag additionally "
         "matches a bare name against domain Tier-0/high-value data when no SID could be resolved "
-        "(offline, --opsec, or --no-ldap). Matches are annotated to verify the account is not a "
+        "(offline, --opsec, or --disable ldap). Matches are annotated to verify the account is not a "
         "same-named local account. Off by default to avoid local-account false positives.",
     )
     ldap.add_argument(
@@ -635,7 +637,6 @@ def build_parser() -> argparse.ArgumentParser:
 
     # Cache options
     cache_group = ap.add_argument_group("Cache options")
-    cache_group.add_argument("--no-cache", action="store_true", help="Disable caching of SID resolutions")
     cache_group.add_argument("--clear-cache", action="store_true", help="Clear the cache before running")
     cache_group.add_argument("--cache-file", help="Path to cache file (default: ~/.taskhound/cache.db)")
 
@@ -653,12 +654,6 @@ def build_parser() -> argparse.ArgumentParser:
         default="./output",
         help="Base output directory (default: ./output). Creates subdirs per output type.",
     )
-    out.add_argument(
-        "--no-backup",
-        action="store_true",
-        help="Disable raw backup collection (XML task files + DPAPI loot). By default, backups are saved to <output-dir>/raw_backups/",
-    )
-    out.add_argument("--no-summary", action="store_true", help="Disable summary table at the end of the run")
 
     # Misc
     misc = ap.add_argument_group("Misc")
@@ -669,16 +664,6 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="PATH",
         help="Save all console output (including debug) to a timestamped log file. "
         "Accepts a directory path — file will be named YYYYMMDD_HHMMSS_taskhound_debug.log",
-    )
-    misc.add_argument(
-        "--no-confirm",
-        action="store_true",
-        help="Skip confirmation prompts for noisy operations (useful for automation/CI)",
-    )
-    misc.add_argument(
-        "--no-preflight",
-        action="store_true",
-        help="Skip pre-flight credential validation (for CI/automation with known-good creds)",
     )
     # Load defaults from config file
     defaults = load_config()
@@ -693,10 +678,6 @@ VALID_OUTPUT_FORMATS = {"plain", "json", "csv", "html"}
 
 
 def validate_args(args):
-    # Initialize no_rpc if not present (for backwards compatibility)
-    if not hasattr(args, 'no_rpc'):
-        args.no_rpc = False
-
     # --services-only implies --services
     if getattr(args, "services_only", False):
         args.services = True
@@ -715,45 +696,71 @@ def validate_args(args):
         # Default to plain output
         args.output_formats = {"plain"}
 
-    # Derive backup flag (default ON, --no-backup disables)
-    args.backup = not getattr(args, 'no_backup', False)
+    # Parse --ldap-creds '[DOMAIN/]USER[:PASSWORD]' into the ldap_* fields every consumer
+    # (effective_ldap_creds + the open-coded fallbacks) reads. TOML [ldap].user/password/domain
+    # populate these too; an explicit --ldap-creds overrides. Split on the FIRST '/' then the
+    # FIRST ':' so passwords may contain ':'.
+    ldap_domain = getattr(args, "ldap_domain", None)
+    ldap_user = getattr(args, "ldap_user", None)
+    ldap_password = getattr(args, "ldap_password", None)
+    if getattr(args, "ldap_creds", None):
+        raw = args.ldap_creds
+        if "/" in raw:
+            dom, _, user_part = raw.partition("/")
+            if dom:
+                ldap_domain = dom
+        else:
+            user_part = raw
+        user, sep, pw = user_part.partition(":")
+        if user:
+            ldap_user = user
+        if sep:
+            ldap_password = pw
+    args.ldap_domain = ldap_domain
+    args.ldap_user = ldap_user
+    args.ldap_password = ldap_password
 
-    # Handle --opsec as alias for all noise-reducing flags
-    # --opsec sets all disable flags for maximum stealth
+
+    # Resolve the disabled-subsystem set: config-file baseline (net of its own enable list),
+    # plus --disable, plus the --opsec preset, minus --enable. This single source of truth
+    # fixes the old bug where a config-file value was silently clobbered and could never be
+    # re-enabled from the CLI.
+    _cfg_dis = set(_parse_subsystems(getattr(args, "config_disable", None), "config [opsec].disable"))
+    _cfg_en = set(_parse_subsystems(getattr(args, "config_enable", None), "config [opsec].enable"))
+    disabled = _cfg_dis - _cfg_en
+    disabled |= set(_parse_subsystems(getattr(args, "disable", None), "--disable"))
     if args.opsec:
-        # Set the underlying flags (--opsec implies all)
-        if not args.no_ldap:
-            args.no_ldap = True
-        if not args.no_rpc:
-            args.no_rpc = True
+        disabled |= set(OPSEC_DISABLE)
         args.loot_mode = "off"
-        if not getattr(args, 'no_credguard', False):
-            args.no_credguard = True
-        if not getattr(args, 'no_validate_creds', False):
-            args.no_validate_creds = True
         # Force sequential scanning to reduce network noise
         if args.threads > 1:
             args.threads = 1
+    disabled -= set(_parse_subsystems(getattr(args, "enable", None), "--enable"))
 
-    # Derive enabled flags from the --no-* flags for cleaner logic
-    # These are the "effective" settings after processing --opsec and --no-rpc
-    args.credguard_detect = not getattr(args, 'no_credguard', False)
-    args.validate_creds = not getattr(args, 'no_validate_creds', False)
+    # Map the resolved set back to the engine-facing flags every consumer reads.
+    args.no_ldap = "ldap" in disabled
+    args.no_rpc = "rpc" in disabled
+    args.no_confirm = "confirm" in disabled
+    args.no_preflight = "preflight" in disabled
+    args.no_cache = "cache" in disabled
+    args.no_summary = "summary" in disabled
+    args.credguard_detect = "credguard" not in disabled
+    args.validate_creds = "validate-creds" not in disabled
+    args.backup = "backup" not in disabled
+
     # --loot {off,files,full} → derived (loot, no_lsa) consumed by the engine
     args.loot = args.loot_mode != "off"
     args.no_lsa = args.loot_mode != "full"
 
-    # --no-rpc implies no credguard and no validate_creds (they require RPC)
+    # rpc disabled implies no credguard / no cred-validation (both require RPC)
     if args.no_rpc:
-        if args.credguard_detect:
-            args.credguard_detect = False
-        if args.validate_creds:
-            args.validate_creds = False
+        args.credguard_detect = False
+        args.validate_creds = False
 
     # Handle LAPS + OPSEC compatibility
     if getattr(args, "laps", False):
         if args.no_ldap and not getattr(args, "force_laps", False):
-            print("[!] ERROR: --laps is incompatible with --no-ldap")
+            print("[!] ERROR: --laps is incompatible with --disable ldap")
             print("[!] LAPS requires LDAP queries to retrieve passwords, which may trigger:")
             print("[!]   - Event ID 4662 (Directory Service Access) for LAPS attribute reads")
             print("[!]   - Event ID 4624 (Logon) for each LAPS-authenticated SMB connection")
@@ -762,9 +769,9 @@ def validate_args(args):
             if args.opsec:
                 print("[!]   1. Remove --opsec flag to use LAPS normally")
             else:
-                print("[!]   1. Remove --no-ldap flag to use LAPS normally")
+                print("[!]   1. Remove ldap from --disable to use LAPS normally")
             print("[!]   2. Add --force-laps to use LAPS while keeping other protections")
-            print("[!]      (RPC operations will still be disabled if --no-rpc/--opsec is set)")
+            print("[!]      (RPC operations will still be disabled if --disable rpc/--opsec is set)")
             sys.exit(1)
 
         if args.no_ldap and getattr(args, "force_laps", False):
@@ -923,30 +930,6 @@ def validate_args(args):
         if "KRB5CCNAME" in os.environ:
             print("[!] Detected KRB5CCNAME environment variable - did you forget the -k flag?")
         sys.exit(1)
-
-    # Parse --ldap-creds '[DOMAIN/]USER[:PASSWORD]' into the ldap_* fields every consumer
-    # (effective_ldap_creds + the open-coded fallbacks) reads. TOML [ldap].user/password/domain
-    # populate these too; an explicit --ldap-creds overrides. Split on the FIRST '/' then the
-    # FIRST ':' so passwords may contain ':'.
-    ldap_domain = getattr(args, "ldap_domain", None)
-    ldap_user = getattr(args, "ldap_user", None)
-    ldap_password = getattr(args, "ldap_password", None)
-    if getattr(args, "ldap_creds", None):
-        raw = args.ldap_creds
-        if "/" in raw:
-            dom, _, user_part = raw.partition("/")
-            if dom:
-                ldap_domain = dom
-        else:
-            user_part = raw
-        user, sep, pw = user_part.partition(":")
-        if user:
-            ldap_user = user
-        if sep:
-            ldap_password = pw
-    args.ldap_domain = ldap_domain
-    args.ldap_user = ldap_user
-    args.ldap_password = ldap_password
 
     # LDAP password and hashes mutual exclusivity
     if args.ldap_password and args.ldap_hashes:

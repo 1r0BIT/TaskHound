@@ -16,8 +16,6 @@ def test_load_output_config(mock_tomllib):
         "output": {
             "formats": ["plain", "json", "csv"],
             "dir": "./out",
-            "no_backup": False,
-            "no_summary": True,
             "debug": True,
         }
     }
@@ -29,8 +27,6 @@ def test_load_output_config(mock_tomllib):
 
     assert config["output"] == "plain,json,csv"
     assert config["output_dir"] == "./out"
-    assert config["no_backup"] is False
-    assert config["no_summary"] is True
     assert config["debug"] is True
 
 
@@ -176,13 +172,13 @@ class TestLoadConfigCache:
         assert config["cache_ttl"] == 24
 
     def test_load_cache_disabled(self, mock_tomllib):
-        """Test loading cache disabled state."""
+        """Test disabling cache via [opsec].disable list."""
         mock_tomllib.load.return_value = {
-            "cache": {"enabled": False}
+            "opsec": {"disable": ["cache"]}
         }
         with patch("builtins.open", mock_open()), patch("os.path.exists", return_value=True):
             config = load_config()
-        assert config["no_cache"] is True
+        assert config["config_disable"] == ["cache"]
 
     def test_load_cache_file(self, mock_tomllib):
         """Test loading cache file path."""
@@ -222,13 +218,13 @@ class TestLoadConfigLDAP:
     """Tests for LDAP config loading."""
 
     def test_load_ldap_disabled(self, mock_tomllib):
-        """Test loading no_ldap flag."""
+        """Test disabling LDAP via [opsec].disable list."""
         mock_tomllib.load.return_value = {
-            "ldap": {"no_ldap": True}
+            "opsec": {"disable": ["ldap"]}
         }
         with patch("builtins.open", mock_open()), patch("os.path.exists", return_value=True):
             config = load_config()
-        assert config["no_ldap"] is True
+        assert config["config_disable"] == ["ldap"]
 
     def test_load_ldap_user(self, mock_tomllib):
         """Test loading LDAP user."""
@@ -300,7 +296,7 @@ class TestValidateArgs:
         parser = build_parser()
         args = parser.parse_args([
             "--offline", "/path",
-            "--no-validate-creds",
+            "--disable", "validate-creds",
         ])
         validate_args(args)
         # validate_creds should be False
@@ -350,7 +346,7 @@ class TestValidateArgs:
         parser = build_parser()
         args = parser.parse_args([
             "--offline", "/path",
-            "--no-rpc",
+            "--disable", "rpc",
         ])
         validate_args(args)
         assert args.no_rpc is True
@@ -380,7 +376,7 @@ class TestValidateArgs:
         parser = build_parser()
         args = parser.parse_args([
             "--offline", "/path",
-            "--no-rpc",
+            "--disable", "rpc",
         ])
         validate_args(args)
         # credguard_detect and validate_creds should be disabled
@@ -396,7 +392,7 @@ class TestValidateArgs:
         parser = build_parser()
         args = parser.parse_args([
             "--offline", "/path",
-            "--no-ldap",
+            "--disable", "ldap",
         ])
         validate_args(args)
         assert args.no_ldap is True
@@ -409,7 +405,7 @@ class TestValidateArgs:
         parser = build_parser()
         args = parser.parse_args([
             "--offline", "/path",
-            "--no-rpc",
+            "--disable", "rpc",
         ])
         validate_args(args)
         assert args.no_rpc is True
@@ -504,6 +500,6 @@ class TestOutputFlags:
     def test_no_backup_flag(self, mock_exists, mock_isdir):
         """Test --no-backup disables backup."""
         parser = build_parser()
-        args = parser.parse_args(["--offline", "/path", "--no-backup"])
+        args = parser.parse_args(["--offline", "/path", "--disable", "backup"])
         validate_args(args)
         assert args.backup is False

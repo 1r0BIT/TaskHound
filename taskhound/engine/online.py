@@ -164,9 +164,9 @@ def process_target(
 
     # Log OPSEC status based on which flags are active
     if opsec:
-        info(f"{target}: OPSEC mode enabled (--no-ldap --no-rpc)")
+        info(f"{target}: OPSEC mode enabled (ldap/rpc disabled)")
     elif no_ldap and no_rpc:
-        info(f"{target}: Stealth mode (--no-ldap --no-rpc)")
+        info(f"{target}: Stealth mode (ldap/rpc disabled)")
     elif no_ldap:
         info(f"{target}: LDAP disabled (--no-ldap)")
     elif no_rpc:
