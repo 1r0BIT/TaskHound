@@ -2,22 +2,17 @@
 """
 Simple BloodHound Connector for TaskHound
 
-Provides basic connectivity to BloodHound instances for real-time high-value user data.
-Supports both BHCE (API) and Legacy (Neo4j Bolt) connections.
+Provides basic connectivity to BloodHound CE for real-time high-value user data
+via its REST API.
 
 Author: 0xr0BIT
 """
 
-import contextlib
 import json
 from typing import Any
 
 import requests
 
-try:
-    from neo4j import GraphDatabase
-except ImportError:
-    GraphDatabase = None  # type: ignore[assignment, misc]  # conditional import fallback
 from ..resolver import TrustInfo
 from ..utils.bh_auth import BloodHoundAuthenticator
 from ..utils.helpers import sanitize_json_string
@@ -52,7 +47,7 @@ def _safe_get_sam(data: dict, key: str) -> str:
 
 
 class BloodHoundConnector:
-    """Simple BloodHound connector for both BHCE and Legacy"""
+    """BloodHound CE connector (REST API)."""
 
     def __init__(
         self,
@@ -64,7 +59,7 @@ class BloodHoundConnector:
         api_key_id: str | None = None,
         timeout: int = 120,
     ):
-        self.bh_type = bh_type  # 'bhce' or 'legacy'
+        self.bh_type = bh_type  # always 'bhce' (legacy backend removed)
         self.ip = ip
         self.username = username
         self.password = password
@@ -90,7 +85,7 @@ class BloodHoundConnector:
 
     def run_cypher_query(self, query: str) -> dict | None:
         """
-        Execute a Cypher query against BloodHound CE (API) or Legacy (Neo4j Bolt).
+        Execute a Cypher query against BloodHound CE via the REST API.
 
         Args:
             query: The Cypher query string
@@ -99,10 +94,7 @@ class BloodHoundConnector:
             JSON response data (dict) or None if failed.
             Format: {"data": {"data": [records], "nodes": {...}}} for compatibility.
         """
-        if self.bh_type == "bhce":
-            return self._run_cypher_query_bhce(query)
-        else:
-            return self._run_cypher_query_legacy(query)
+        return self._run_cypher_query_bhce(query)
 
     def _run_cypher_query_bhce(self, query: str) -> dict | None:
         """Execute Cypher query against BHCE via REST API."""
@@ -125,55 +117,10 @@ class BloodHoundConnector:
             warn(f"Error executing Cypher query: {e}")
             return None
 
-    @contextlib.contextmanager
-    def _legacy_driver(self):
-        """Yield a Neo4j driver for the legacy bolt connection (port 7687); always closes it.
-
-        Callers must still guard `if GraphDatabase is None` first — the no-driver
-        return value differs per caller. The try/finally here guarantees the driver
-        is closed even when a caller returns from inside a `with driver.session()`.
-        """
-        driver = GraphDatabase.driver(f"bolt://{self.ip}:7687", auth=(self.username, self.password))  # type: ignore[arg-type]  # Optional credentials validated before use
-        try:
-            yield driver
-        finally:
-            driver.close()
-
-    def _run_cypher_query_legacy(self, query: str) -> dict | None:
-        """
-        Execute Cypher query against Legacy BloodHound via Neo4j Bolt.
-
-        Returns data in BHCE-compatible format for caller compatibility.
-        """
-        if GraphDatabase is None:
-            debug("neo4j library not installed - cannot execute Legacy Cypher query")
-            return None
-
-        try:
-            with self._legacy_driver() as driver, driver.session() as session:
-                result = session.run(query)
-                # Convert Neo4j records to list of dicts
-                records = [dict(record) for record in result]
-
-            # Return in BHCE-compatible format
-            # BHCE returns: {"data": {"data": [...], "nodes": {...}}}
-            # For simple queries like SID resolution, callers expect data.data[0].name
-            return {"data": {"data": records}}
-
-        except Exception as e:
-            debug(f"Legacy Cypher query failed: {e}")
-            return None
-
     def connect_and_query(self) -> bool:
         """Connect to BloodHound and query high-value users"""
         try:
-            if self.bh_type == "bhce":
-                return self._query_bhce()
-            elif self.bh_type == "legacy":
-                return self._query_legacy()
-            else:
-                warn(f"Unknown BloodHound type: {self.bh_type}")
-                return False
+            return self._query_bhce()
         except Exception as e:
             warn(f"BloodHound connection failed: {e}")
             return False
@@ -301,85 +248,6 @@ class BloodHoundConnector:
             warn("BloodHound BHCE query timed out")
             return False
 
-    def _query_legacy(self) -> bool:
-        """Query Legacy BloodHound via Neo4j Bolt"""
-        if GraphDatabase is None:
-            warn("neo4j library not installed - required for Legacy BloodHound connection")
-            warn("Install with: pip install neo4j")
-            return False
-
-        # Comprehensive query for both high-value and Tier 0 users
-        # This combines high-value detection with Tier 0 group membership
-        comprehensive_query = """
-        MATCH (u:User)
-        WHERE u.highvalue = true
-           OR u.admincount = true
-        OPTIONAL MATCH (u)-[:MemberOf*1..]->(g:Group)
-        WITH u, properties(u) as all_props, collect(g.name) as groups, collect(g.objectid) as group_sids
-        RETURN u.samaccountname AS SamAccountName, all_props, groups, group_sids
-        ORDER BY SamAccountName
-        UNION
-        MATCH (u:User)-[:MemberOf*1..]->(g:Group)
-        WHERE g.objectid =~ 'S-1-5-32-544.*'
-           OR g.objectid =~ '.*-512$'
-           OR g.objectid =~ '.*-519$'
-           OR g.objectid =~ '.*-518$'
-           OR g.objectid =~ '.*-516$'
-           OR g.objectid =~ '.*-526$'
-           OR g.objectid =~ '.*-527$'
-           OR g.objectid =~ '.*-500$'
-        OPTIONAL MATCH (u)-[:MemberOf*1..]->(all_g:Group)
-        WITH u, properties(u) as all_props, collect(all_g.name) as groups, collect(all_g.objectid) as group_sids
-        RETURN u.samaccountname AS SamAccountName, all_props, groups, group_sids
-        ORDER BY SamAccountName
-        """
-
-        try:
-            with self._legacy_driver() as driver:
-                # Test connection
-                try:
-                    with driver.session() as session:
-                        result = session.run("MATCH (n) RETURN count(n) LIMIT 1")
-                        record = result.single()
-                        if record is None:
-                            return False
-                        record[0]  # This will raise an exception if connection fails
-
-                    status(f"[+] Connected to Legacy BloodHound at {self.ip}:7687")
-                    status("[*] Collecting high-value user data from BloodHound (be patient)")
-
-                except Exception as e:
-                    if "authentication" in str(e).lower() or "credentials" in str(e).lower():
-                        warn("BloodHound login failed - invalid credentials")
-                    else:
-                        warn(f"BloodHound Legacy connection failed at {self.ip}:7687")
-                        warn("Check if Neo4j is running and accessible")
-                    return False
-
-                with driver.session() as session:
-                    users_found: set[str] = set()
-
-                    # Single comprehensive query instead of multiple queries
-                    try:
-                        result = session.run(comprehensive_query)
-                        for record in result:
-                            self._process_legacy_user(record, users_found)
-
-                        if len(users_found) == 0:
-                            warn("No high-value or Tier 0 users found in Legacy BloodHound")
-                        else:
-                            good(f"Retrieved {len(users_found)} high-value users from Legacy BloodHound")
-
-                    except Exception as e:
-                        warn(f"Legacy BloodHound query failed: {e}")
-                        return False
-
-                return True
-
-        except Exception as e:
-            warn(f"BloodHound query execution failed: {e}")
-            return False
-
     def _get_user_groups_bhce(self, username: str) -> tuple:
         """Get group memberships for a user in BHCE"""
         if not username:
@@ -440,40 +308,11 @@ class BloodHoundConnector:
             "group_names": user_data.get("group_names", []) or [],
         }
 
-    def _process_legacy_user(self, record, users_found: set):
-        """Process a user from Legacy BloodHound format (matches README query)"""
-        sam = _safe_get_sam(record, "SamAccountName")
-        if not sam or sam in users_found:
-            return
-
-        users_found.add(sam)
-        all_props = record.get("all_props", {}) or {}  # Ensure it's never None
-        groups = record.get("groups", []) or []  # Ensure it's never None
-        group_sids = record.get("group_sids", []) or []  # Ensure it's never None
-
-        # Ensure all_props is a dictionary
-        if not isinstance(all_props, dict):
-            all_props = {}
-
-        self.users_data[sam] = {
-            "SamAccountName": sam,
-            "all_props": all_props,
-            "groups": group_sids,  # SIDs for compatibility with existing code
-            "group_names": groups,  # Display names
-            # Extract common fields from all_props for compatibility (with None safety)
-            "sid": all_props.get("objectid", "") or "",
-            "samaccountname": sam,
-            "domain": all_props.get("domain", "") or "",
-            "admincount": all_props.get("admincount", False),
-            "pwdlastset": all_props.get("pwdlastset"),
-            "lastlogon": all_props.get("lastlogon"),
-        }
-
     def get_all_computers(self) -> dict[str, str]:
         """
         Get all computer objects from BloodHound and return hostname -> SID mapping.
 
-        Works with both BHCE (API) and Legacy BloodHound (Neo4j).
+        Queries all Computer nodes from BloodHound CE.
 
         Returns:
             Dict mapping uppercase hostname (without domain suffix) to SID
@@ -481,59 +320,31 @@ class BloodHoundConnector:
         """
         computers: dict[str, str] = {}
 
-        # Same Cypher query works for both BHCE and Legacy
         query = "MATCH (c:Computer) RETURN c"
 
         try:
-            if self.bh_type == "bhce":
-                data = self.run_cypher_query(query)
+            data = self.run_cypher_query(query)
 
-                if data:
-                    nodes = _bhce_nodes(data)
+            if data:
+                nodes = _bhce_nodes(data)
 
-                    for _, node_data in nodes.items():
-                        object_id = node_data.get("objectId", "")
-                        label = node_data.get("label", "")
+                for _, node_data in nodes.items():
+                    object_id = node_data.get("objectId", "")
+                    label = node_data.get("label", "")
 
-                        if not object_id or not label:
-                            continue
+                    if not object_id or not label:
+                        continue
 
-                        # Extract hostname from label (e.g., "DC01.CORP.LOCAL@CORP.LOCAL" -> "DC01")
-                        hostname = label.split("@")[0] if "@" in label else label
+                    # Extract hostname from label (e.g., "DC01.CORP.LOCAL@CORP.LOCAL" -> "DC01")
+                    hostname = label.split("@")[0] if "@" in label else label
 
-                        # Strip domain suffix
-                        if "." in hostname:
-                            hostname = hostname.split(".")[0]
+                    # Strip domain suffix
+                    if "." in hostname:
+                        hostname = hostname.split(".")[0]
 
-                        hostname = hostname.upper()
-                        if hostname:
-                            computers[hostname] = object_id.upper()
-
-            elif self.bh_type == "legacy":
-                if GraphDatabase is None:
-                    warn("neo4j library not installed - required for Legacy BloodHound")
-                    return computers
-
-                with self._legacy_driver() as driver, driver.session() as session:
-                    result = session.run(query)
-                    for record in result:
-                        node = record["c"]
-                        properties = dict(node) if node else {}
-
-                        object_id = properties.get("objectid", "")
-                        name = properties.get("name", "")
-
-                        if not object_id or not name:
-                            continue
-
-                        # Extract hostname from name (e.g., "DC01.CORP.LOCAL" -> "DC01")
-                        hostname = name
-                        if "." in hostname:
-                            hostname = hostname.split(".")[0]
-
-                        hostname = hostname.upper()
-                        if hostname:
-                            computers[hostname] = object_id.upper()
+                    hostname = hostname.upper()
+                    if hostname:
+                        computers[hostname] = object_id.upper()
 
             debug(f"BloodHound: Loaded {len(computers)} computer SIDs")
             return computers
@@ -556,10 +367,6 @@ class BloodHoundConnector:
         Returns:
             Dict with 'name' (FQDN) and 'objectid' (domain SID), or None if not found
         """
-        if self.bh_type != "bhce":
-            warn("Domain query only supported for BloodHound CE")
-            return None
-
         try:
             # Build Cypher query with case-insensitive STARTS WITH
             # Note: Must add '.' after NETBIOS to avoid matching parent domains
@@ -602,10 +409,6 @@ class BloodHoundConnector:
             e.g., "S-1-5-21-123-456-789" -> TrustInfo(fqdn="CHILD.CORP.LOCAL", is_intra_forest=True)
         """
         result: dict[str, str | TrustInfo] = {}
-
-        if self.bh_type != "bhce":
-            debug("Domain SID query only supported for BloodHound CE")
-            return result
 
         try:
             # First, query all Domain nodes - they contain the domain SID as objectId
@@ -690,10 +493,6 @@ class BloodHoundConnector:
         Returns:
             Dict with 'name' (UPN), 'objectid' (user SID), and 'node_id' (BH node ID), or None if not found
         """
-        if self.bh_type != "bhce":
-            warn("User query only supported for BloodHound CE")
-            return None
-
         try:
             # Build Cypher query - match by name (which is UPN for users in BloodHound)
             # Use case-insensitive matching for reliability
@@ -738,10 +537,7 @@ class BloodHoundConnector:
             Dict with user properties including 'pwdlastset', 'lastlogon', 'sid', etc.
             or None if user not found
         """
-        if self.bh_type == "bhce":
-            return self._get_user_properties_bhce(identifier)
-        else:
-            return self._get_user_properties_legacy(identifier)
+        return self._get_user_properties_bhce(identifier)
 
     def _get_user_properties_bhce(self, identifier: str) -> dict[str, Any] | None:
         """Get user properties from BloodHound CE API.
@@ -800,61 +596,6 @@ class BloodHoundConnector:
             debug(f"Error querying user properties for '{identifier}': {e}")
             return None
 
-    def _get_user_properties_legacy(self, identifier: str) -> dict[str, Any] | None:
-        """Get user properties from Legacy BloodHound via Neo4j.
-
-        Queries by SID (objectid) when possible, falls back to UPN (name).
-        NEVER queries by sAMAccountName alone due to cross-domain ambiguity.
-        """
-        if GraphDatabase is None:
-            debug("neo4j library not installed - cannot query Legacy BloodHound")
-            return None
-
-        try:
-            identifier = identifier.strip()
-
-            # Determine query type based on identifier format
-            if identifier.upper().startswith("S-1-5-"):
-                # SID lookup - PREFERRED
-                query = f"MATCH (u:User) WHERE u.objectid = '{identifier.upper()}' RETURN u"
-            elif "@" in identifier:
-                # UPN lookup
-                query = f"MATCH (u:User) WHERE toLower(u.name) = '{identifier.lower()}' RETURN u"
-            elif "\\" in identifier:
-                # DOMAIN\user format
-                parts = identifier.split("\\", 1)
-                domain_part = parts[0].upper()
-                user_part = parts[1].lower()
-                query = f"MATCH (u:User) WHERE toLower(u.samaccountname) = '{user_part}' AND toUpper(u.domain) CONTAINS '{domain_part}' RETURN u"
-            else:
-                # Plain username - ambiguous
-                debug(f"WARNING: Querying by sAMAccountName alone is ambiguous: {identifier}")
-                query = f"MATCH (u:User) WHERE toLower(u.samaccountname) = '{identifier.lower()}' RETURN u LIMIT 1"
-
-            with self._legacy_driver() as driver, driver.session() as session:
-                result = session.run(query)
-                record = result.single()
-
-                if record:
-                    user_node = record["u"]
-                    properties = dict(user_node)
-
-                    return {
-                        "samaccountname": properties.get("samaccountname", ""),
-                        "sid": properties.get("objectid", ""),
-                        "pwdlastset": properties.get("pwdlastset"),
-                        "lastlogon": properties.get("lastlogon"),
-                        "admincount": properties.get("admincount", False),
-                        "enabled": properties.get("enabled", True),
-                        "domain": properties.get("domain", ""),
-                    }
-
-            return None
-
-        except Exception as e:
-            debug(f"Error querying Legacy BH user properties for '{identifier}': {e}")
-            return None
-
     def get_user_gmsa_status(self, username: str) -> dict[str, Any] | None:
         """
         Query BloodHound for user's gMSA/MSA status.
@@ -870,10 +611,6 @@ class BloodHoundConnector:
         Returns:
             Dict with 'is_gmsa', 'is_msa', 'name', 'objectid' or None if not found
         """
-        if self.bh_type != "bhce":
-            # Legacy BloodHound also has these properties, but use Neo4j differently
-            return self._get_user_gmsa_status_legacy(username)
-
         try:
             # Extract username part (remove domain prefix if present)
             clean_username = username
@@ -966,80 +703,6 @@ class BloodHoundConnector:
             debug(f"Error checking ReadGMSAPassword edge for '{user_name}': {e}")
             return False
 
-    def _get_user_gmsa_status_legacy(self, username: str) -> dict[str, Any] | None:
-        """
-        Query Legacy BloodHound (Neo4j) for user's gMSA/MSA status.
-
-        Args:
-            username: Username to query (with or without domain prefix)
-
-        Returns:
-            Dict with 'is_gmsa', 'is_msa', 'name', 'objectid' or None if not found
-        """
-        if GraphDatabase is None:
-            debug("neo4j library not installed - cannot query Legacy BloodHound for gMSA status")
-            return None
-
-        try:
-            # Extract username part
-            clean_username = username
-            if "\\" in username:
-                clean_username = username.split("\\")[-1]
-            elif "@" in username:
-                clean_username = username.split("@")[0]
-
-            # Keep the $ suffix for gMSA/MSA accounts - BloodHound stores them with $
-            query_username = clean_username
-
-            # Build query - search by samaccountname (more reliable than UPN)
-            query = f"MATCH (u:User) WHERE toLower(u.samaccountname) = '{query_username.lower()}' RETURN u"
-
-            with self._legacy_driver() as driver, driver.session() as session:
-                result = session.run(query)
-                record = result.single()
-
-                if record:
-                    node = record["u"]
-                    properties = dict(node) if node else {}
-
-                    is_gmsa = properties.get("gmsa", False)
-                    is_msa = properties.get("msa", False)
-                    user_name = properties.get("name", "")
-                    sam = properties.get("samaccountname", "")
-
-                    # Fallback 1: Check for incoming ReadGMSAPassword edges
-                    if not is_gmsa and not is_msa and sam:
-                        edge_query = f"MATCH ()-[:ReadGMSAPassword]->(u) WHERE toLower(u.samaccountname) = '{sam.lower()}' RETURN u"
-                        edge_result = session.run(edge_query)
-                        if edge_result.single():
-                            is_gmsa = True
-                            debug(f"[Legacy BH gMSA] Detected via ReadGMSAPassword edge: {sam}")
-
-                    # Fallback 2: Check distinguishedname for Managed Service Accounts container
-                    # SharpHound may not always populate gmsa/msa properties
-                    if not is_gmsa and not is_msa:
-                        dn = properties.get("distinguishedname", "").upper()
-                        if "CN=MANAGED SERVICE ACCOUNTS," in dn:
-                            if sam.endswith("$"):
-                                is_gmsa = True
-                                debug(f"[Legacy BH gMSA] Detected via DN container: {dn}")
-                            else:
-                                is_msa = True
-                                debug(f"[Legacy BH MSA] Detected via DN container: {dn}")
-
-                    return {
-                        "is_gmsa": is_gmsa,
-                        "is_msa": is_msa,
-                        "name": user_name,
-                        "objectid": properties.get("objectid", ""),
-                    }
-
-            return None
-
-        except Exception as e:
-            debug(f"Error querying Legacy BH gMSA status for '{username}': {e}")
-            return None
-
     def validate_and_resolve_cross_domain_user(self, netbios_domain: str, username: str) -> dict[str, str | None] | None:
         """
         Complete cross-domain user resolution workflow:
@@ -1125,67 +788,46 @@ def connect_bloodhound(args) -> tuple[dict[str, Any] | None, BloodHoundConnector
     if not args.bh_live:
         return None, None
 
-    # Determine BloodHound type
-    bh_type = "bhce" if args.bhce else "legacy"
-    is_legacy = bh_type == "legacy"
-
     # Normalize the connector URI (preserves scheme and adds port if missing)
     from ..output.bloodhound import normalize_bloodhound_connector
 
-    connector_uri = normalize_bloodhound_connector(args.bh_connector, is_legacy=is_legacy)
+    connector_uri = normalize_bloodhound_connector(args.bh_connector)
+    good(f"Connecting to BHCE BloodHound at {connector_uri}...")
 
-    display_type = "BHCE" if args.bhce else "Legacy"
-    good(f"Connecting to {display_type} BloodHound at {connector_uri}...")
+    def _make_connector(uri: str) -> BloodHoundConnector:
+        return BloodHoundConnector(
+            bh_type="bhce",
+            ip=uri,  # Full URI with scheme and port
+            username=args.bh_user,
+            password=args.bh_password,
+            api_key=getattr(args, "bh_api_key", None),
+            api_key_id=getattr(args, "bh_api_key_id", None),
+            timeout=getattr(args, "bh_timeout", 120),
+        )
 
-    # Create connector and attempt connection
-    connector = BloodHoundConnector(
-        bh_type=bh_type,
-        ip=connector_uri,  # Full URI with scheme and port
-        username=args.bh_user,
-        password=args.bh_password,
-        api_key=getattr(args, "bh_api_key", None),
-        api_key_id=getattr(args, "bh_api_key_id", None),
-        timeout=getattr(args, "bh_timeout", 120),
-    )
-
+    connector = _make_connector(connector_uri)
     if connector.connect_and_query():
         users_data = connector.get_users_data()
-
-        # Save to file if requested
         if args.bh_save:
             connector.save_to_file(args.bh_save)
-
         return users_data, connector
 
     # Connection failed - try alternate protocol (http <-> https)
-    if not is_legacy:  # Only for BHCE (Legacy uses bolt://)
-        from ..output.bloodhound import _get_alternate_protocol_uri
+    from ..output.bloodhound import _get_alternate_protocol_uri
 
-        alt_uri = _get_alternate_protocol_uri(connector_uri)
-        if alt_uri:
-            original_scheme = "https" if connector_uri.startswith("https://") else "http"
-            alt_scheme = "http" if original_scheme == "https" else "https"
-            warn(f"Connection failed with {original_scheme}://, trying {alt_scheme}://...")
+    alt_uri = _get_alternate_protocol_uri(connector_uri)
+    if alt_uri:
+        original_scheme = "https" if connector_uri.startswith("https://") else "http"
+        alt_scheme = "http" if original_scheme == "https" else "https"
+        warn(f"Connection failed with {original_scheme}://, trying {alt_scheme}://...")
 
-            connector = BloodHoundConnector(
-                bh_type=bh_type,
-                ip=alt_uri,
-                username=args.bh_user,
-                password=args.bh_password,
-                api_key=getattr(args, "bh_api_key", None),
-                api_key_id=getattr(args, "bh_api_key_id", None),
-                timeout=getattr(args, "bh_timeout", 120),
-            )
-
-            if connector.connect_and_query():
-                status(f"[+] Successfully connected using {alt_scheme}://")
-                users_data = connector.get_users_data()
-
-                # Save to file if requested
-                if args.bh_save:
-                    connector.save_to_file(args.bh_save)
-
-                return users_data, connector
+        connector = _make_connector(alt_uri)
+        if connector.connect_and_query():
+            status(f"[+] Successfully connected using {alt_scheme}://")
+            users_data = connector.get_users_data()
+            if args.bh_save:
+                connector.save_to_file(args.bh_save)
+            return users_data, connector
 
     warn("BloodHound connection failed - continuing without high-value data")
     return None, None
