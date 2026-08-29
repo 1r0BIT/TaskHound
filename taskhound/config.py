@@ -588,18 +588,14 @@ def build_parser() -> argparse.ArgumentParser:
         help="Disable LDAP queries for SID resolution (improves OPSEC but reduces user-friendliness)",
     )
     ldap.add_argument(
-        "--ldap-user", help="Alternative username for SID lookup (can be different from main auth credentials)"
-    )
-    ldap.add_argument(
-        "--ldap-password",
-        help="Alternative password for SID lookup (plaintext only - use with --ldap-hashes for hash-based auth)",
+        "--ldap-creds",
+        help="Alternative credentials for SID lookups as '[DOMAIN/]USER[:PASSWORD]' (impacket-style). "
+        "Omit any part to inherit it from the primary auth (e.g. 'corp.local/' overrides only the domain). "
+        "For pass-the-hash use --ldap-hashes.",
     )
     ldap.add_argument(
         "--ldap-hashes",
         help="Alternative NTLM hashes for SID lookup (format: [LM:]NT, e.g., :2D0AA42EB9B24A64E5427A65552AE1F4 or aad3b435b51404eeaad3b435b51404ee:2D0AA42EB9B24A64E5427A65552AE1F4)",
-    )
-    ldap.add_argument(
-        "--ldap-domain", help="Alternative domain for SID lookup (can be different from main auth domain)"
     )
     ldap.add_argument(
         "--ldap-tier0",
@@ -941,10 +937,34 @@ def validate_args(args):
             print("[!] Detected KRB5CCNAME environment variable - did you forget the -k flag?")
         sys.exit(1)
 
+    # Parse --ldap-creds '[DOMAIN/]USER[:PASSWORD]' into the ldap_* fields every consumer
+    # (effective_ldap_creds + the open-coded fallbacks) reads. TOML [ldap].user/password/domain
+    # populate these too; an explicit --ldap-creds overrides. Split on the FIRST '/' then the
+    # FIRST ':' so passwords may contain ':'.
+    ldap_domain = getattr(args, "ldap_domain", None)
+    ldap_user = getattr(args, "ldap_user", None)
+    ldap_password = getattr(args, "ldap_password", None)
+    if getattr(args, "ldap_creds", None):
+        raw = args.ldap_creds
+        if "/" in raw:
+            dom, _, user_part = raw.partition("/")
+            if dom:
+                ldap_domain = dom
+        else:
+            user_part = raw
+        user, sep, pw = user_part.partition(":")
+        if user:
+            ldap_user = user
+        if sep:
+            ldap_password = pw
+    args.ldap_domain = ldap_domain
+    args.ldap_user = ldap_user
+    args.ldap_password = ldap_password
+
     # LDAP password and hashes mutual exclusivity
     if args.ldap_password and args.ldap_hashes:
-        print("[!] ERROR: Cannot specify both --ldap-password and --ldap-hashes")
-        print("[!] Use --ldap-password for plaintext OR --ldap-hashes for NTLM hashes")
+        print("[!] ERROR: Cannot specify both a password (via --ldap-creds) and --ldap-hashes")
+        print("[!] Use --ldap-creds 'DOMAIN/USER:PASSWORD' for plaintext OR --ldap-hashes for NTLM hashes")
         sys.exit(1)
 
     # LDAP requires FQDN format - warn if domain appears to be NetBIOS

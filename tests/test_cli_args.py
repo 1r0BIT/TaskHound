@@ -76,9 +76,8 @@ def test_help_output_includes_ldap():
 
         output = sys.stdout.getvalue()
 
-        assert "--ldap-user" in output, "Missing --ldap-user flag"
-        assert "--ldap-password" in output, "Missing --ldap-password flag"
-        assert "--ldap-domain" in output, "Missing --ldap-domain flag"
+        assert "--ldap-creds" in output, "Missing --ldap-creds flag"
+        assert "--ldap-hashes" in output, "Missing --ldap-hashes flag"
 
     finally:
         sys.argv = old_argv
