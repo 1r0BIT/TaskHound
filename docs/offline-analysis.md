@@ -12,7 +12,7 @@ taskhound --offline /path/to/backups/HOSTNAME
 
 The directory should contain task XML files. TaskHound will parse, classify, and report on them exactly like online mode, minus the network bits. No credentials needed, no SMB, no DNS headaches. It's honestly kind of relaxing.
 
-SID resolution won't work without network access, so you'll see raw SIDs where names would normally be. You can work around this by combining with `--dc-ip` and credentials if the domain is reachable from your analysis box, but at that point you might as well run online mode.
+SID resolution won't work without network access, so you'll see raw SIDs where names would normally be. You can work around this by combining with `--dc` and credentials if the domain is reachable from your analysis box, but at that point you might as well run online mode.
 
 ## Mounted Disk Images
 

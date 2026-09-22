@@ -15,8 +15,9 @@
 # kerberos = true
 
 [target]
-# Default domain controller
-# dc_ip = "10.0.0.1"
+# Default domain controller (CLI: --dc). IP, hostname, or FQDN.
+# Use a hostname/FQDN for Kerberos — an IP cannot form the SMB SPN.
+# dc_ip = "dc01.corp.local"
 # nameserver = "10.0.0.53"  # DNS server for lookups (defaults to dc_ip or system DNS)
 # target = "10.0.0.1"
 # targets_file = "targets.txt"

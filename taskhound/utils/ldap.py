@@ -144,7 +144,7 @@ def get_ldap_connection(
         if not dc_ip:
             raise LDAPConnectionError(
                 f"Could not discover DC for domain {domain}. "
-                "Specify --dc-ip explicitly or check DNS configuration."
+                "Specify --dc explicitly or check DNS configuration."
             )
         debug(f"LDAP: Auto-discovered DC: {dc_ip}")
 

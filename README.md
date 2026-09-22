@@ -52,11 +52,21 @@ taskhound -u cloud.strife -p 'Buster$word97!' -d shinra.local -t reactor01.shinr
 taskhound -u cloud.strife -p 'Buster$word97!' -d shinra.local -t reactor01.shinra.local --services-only
 
 # Auto-discover all domain computers, 20 threads
-taskhound -u cloud.strife -p 'Buster$word97!' -d shinra.local --dc-ip 10.0.0.1 --auto-targets --threads 20
+taskhound -u cloud.strife -p 'Buster$word97!' -d shinra.local --dc 10.0.0.1 --auto-targets --threads 20
 
 # Full stealth mode
 taskhound -u cloud.strife -p 'Buster$word97!' -d shinra.local -t reactor01.shinra.local --opsec --jitter 5
 ```
+
+After uploading to BloodHound CE, view the core attack path in the **Explore > Cypher** tab:
+
+```cypher
+MATCH p = (:Computer)-[:TH_HasTaskWithStoredCreds]->(:TH_ScheduledTask)-[:TH_RunsAs]->(:User)
+RETURN p
+```
+
+Custom kinds are `TH_`-prefixed (required by BHCE v9); native kinds (`Computer`, `User`) are not.
+More ready-made queries: [`docs/opengraph/queries/starter_queries.json`](docs/opengraph/queries/starter_queries.json).
 
 ## Key Features
 

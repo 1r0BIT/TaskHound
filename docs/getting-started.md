@@ -47,7 +47,7 @@ You'll get a summary table at the end showing task counts per host. Default outp
 taskhound -u cloud.strife -p 'Buster$word97!' -d shinra.local --targets-file targets.txt --threads 10
 
 # Auto-discover every domain computer (this will make any decent SOC light up like a Christmas tree)
-taskhound -u cloud.strife -p 'Buster$word97!' -d shinra.local --dc-ip 10.0.0.1 --auto-targets --threads 20
+taskhound -u cloud.strife -p 'Buster$word97!' -d shinra.local --dc 10.0.0.1 --auto-targets --threads 20
 ```
 
 ## Common First-Run Issues
@@ -58,7 +58,7 @@ taskhound -u cloud.strife -p 'Buster$word97!' -d shinra.local --dc-ip 10.0.0.1 -
 
 **"Access denied"**: You need local admin on the target to read task XMLs from the `C$` share. A regular domain user won't cut it. This is where [LAPS integration](authentication.md#laps-integration) comes in handy for multi-host scans.
 
-**DNS failures**: If hostnames aren't resolving, point TaskHound at a DC with `--dc-ip 10.0.0.1`. It uses that for DNS too. Or use `--nameserver` if your DNS server is different from the DC (it happens).
+**DNS failures**: If hostnames aren't resolving, point TaskHound at a DC with `--dc 10.0.0.1`. It uses that for DNS too. Or use `--nameserver` if your DNS server is different from the DC (it happens).
 
 **"No tasks found"**: By default, TaskHound skips the `\Microsoft` folder (it's mostly noise). If you genuinely want everything, use `--include-all`, but fair warning: it's slow and mostly built-in Windows tasks.
 

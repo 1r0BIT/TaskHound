@@ -2,7 +2,8 @@ import sys
 
 from ..resolver import extract_domain_sid_from_hv
 from ..resolver.backends import resolve_sid_via_ldap
-from .helpers import domain_to_base_dn
+from .dns import discover_domain_controllers
+from .helpers import domain_to_base_dn, is_ipv4
 from .logging import good, info, warn
 
 
@@ -21,6 +22,8 @@ def preflight_credential_check(
     ldap_hashes: str | None = None,
     no_ldap: bool = False,
     targets: list | None = None,
+    nameserver: str | None = None,
+    dns_tcp: bool = False,
 ):
     """Validate credentials before scanning to prevent account lockout.
 
@@ -38,57 +41,79 @@ def preflight_credential_check(
 
     info("Pre-flight credential check...")
 
-    # --- 1. Main auth: test SMB against DC or first target ---
-    smb_target = dc_ip
-    if not smb_target and targets:
-        smb_target = targets[0]
-    if not smb_target:
-        warn("Pre-flight: no --dc-ip or target available for credential test — skipping")
-        return
-
-    try:
-        from ..smb.connection import smb_connect
-
-        smb = smb_connect(
-            target=smb_target,
-            domain=domain,
-            username=username,
-            password=hashes or password,
-            kerberos=kerberos,
-            dc_ip=dc_ip,
-            timeout=timeout,
-            aes_key=aes_key,
-        )
-        smb.close()
-        good(f"Pre-flight: main credentials validated ({username}@{domain} → {smb_target})")
-    except Exception as e:
-        err_str = str(e)
-        # Detect common auth failures
-        is_auth_failure = any(tok in err_str.upper() for tok in [
-            "STATUS_LOGON_FAILURE",
-            "STATUS_ACCOUNT_DISABLED",
-            "STATUS_ACCOUNT_LOCKED_OUT",
-            "STATUS_PASSWORD_EXPIRED",
-            "STATUS_PASSWORD_MUST_CHANGE",
-            "KDC_ERR_PREAUTH_FAILED",
-            "KDC_ERR_CLIENT_REVOKED",
-            "KDC_ERR_C_PRINCIPAL_UNKNOWN",
-        ])
-        if is_auth_failure:
-            from .console import console
-            console.print(
-                f"\n[bold red]CREDENTIAL CHECK FAILED[/] — main auth ({username}@{domain}) "
-                f"against {smb_target}:\n  {err_str}\n\n"
-                "[bold yellow]Aborting to prevent account lockout.[/]\n"
-                "Fix credentials and retry. "
-                "If you are sure the creds are correct, check lockout threshold and DC reachability."
-            )
-            sys.exit(1)
+    # --- 1. Main auth: test SMB against the DC ---
+    # For Kerberos the SMB service ticket is cifs/<remoteName>; an IP produces a
+    # bogus SPN (KDC_ERR_S_PRINCIPAL_UNKNOWN), and a domain-credential check
+    # belongs against the DC/KDC — never a scan target. So under Kerberos we
+    # require a DC *hostname* (from --dc, else DNS-SRV discovery) and skip the
+    # SMB check if only an IP is known. NTLM has no SPN constraint, so it may
+    # fall back to the first scan target.
+    if kerberos:
+        if dc_ip and not is_ipv4(dc_ip):
+            smb_target = dc_ip
         else:
-            # Non-auth error (network timeout, connection refused, etc.)
-            # Warn but don't abort — the target might just be unreachable
-            warn(f"Pre-flight: could not verify main credentials against {smb_target}: {err_str}")
-            warn("Proceeding anyway — this may be a connectivity issue, not a credential problem")
+            try:
+                dcs = discover_domain_controllers(domain, nameserver=nameserver, use_tcp=dns_tcp)
+            except Exception:
+                dcs = []
+            smb_target = next((d for d in dcs if not is_ipv4(d)), None)
+        if not smb_target:
+            warn(
+                "Pre-flight: Kerberos credential check needs a DC hostname/FQDN "
+                "(pass --dc <hostname>) — skipping SMB check"
+            )
+    else:
+        smb_target = dc_ip
+        if not smb_target and targets:
+            smb_target = targets[0]
+        if not smb_target:
+            warn("Pre-flight: no --dc or target available for credential test — skipping")
+            return
+
+    if smb_target:
+        try:
+            from ..smb.connection import smb_connect
+
+            smb = smb_connect(
+                target=smb_target,
+                domain=domain,
+                username=username,
+                password=hashes or password,
+                kerberos=kerberos,
+                dc_ip=dc_ip,
+                timeout=timeout,
+                aes_key=aes_key,
+            )
+            smb.close()
+            good(f"Pre-flight: main credentials validated ({username}@{domain} → {smb_target})")
+        except Exception as e:
+            err_str = str(e)
+            # Detect common auth failures
+            is_auth_failure = any(tok in err_str.upper() for tok in [
+                "STATUS_LOGON_FAILURE",
+                "STATUS_ACCOUNT_DISABLED",
+                "STATUS_ACCOUNT_LOCKED_OUT",
+                "STATUS_PASSWORD_EXPIRED",
+                "STATUS_PASSWORD_MUST_CHANGE",
+                "KDC_ERR_PREAUTH_FAILED",
+                "KDC_ERR_CLIENT_REVOKED",
+                "KDC_ERR_C_PRINCIPAL_UNKNOWN",
+            ])
+            if is_auth_failure:
+                from .console import console
+                console.print(
+                    f"\n[bold red]CREDENTIAL CHECK FAILED[/] — main auth ({username}@{domain}) "
+                    f"against {smb_target}:\n  {err_str}\n\n"
+                    "[bold yellow]Aborting to prevent account lockout.[/]\n"
+                    "Fix credentials and retry. "
+                    "If you are sure the creds are correct, check lockout threshold and DC reachability."
+                )
+                sys.exit(1)
+            else:
+                # Non-auth error (network timeout, connection refused, etc.)
+                # Warn but don't abort — the target might just be unreachable
+                warn(f"Pre-flight: could not verify main credentials against {smb_target}: {err_str}")
+                warn("Proceeding anyway — this may be a connectivity issue, not a credential problem")
 
     # --- 2. Dedicated LDAP auth (if different from main) ---
     if no_ldap:
@@ -108,7 +133,7 @@ def preflight_credential_check(
 
     ldap_target = dc_ip
     if not ldap_target:
-        warn("Pre-flight: no --dc-ip for LDAP credential test — skipping")
+        warn("Pre-flight: no --dc for LDAP credential test — skipping")
         return
 
     try:

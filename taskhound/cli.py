@@ -670,7 +670,7 @@ This scan involves:
     # Validates creds with a single auth attempt BEFORE scanning to prevent
     # account lockout from repeated bad-password attempts across N targets.
     if not args.offline and not args.offline_disk and not args.no_preflight and hasattr(args, "username") and args.username:
-        # Build a quick target list for fallback if no --dc-ip
+        # Build a quick target list for fallback if no --dc
         quick_targets = []
         if args.target:
             quick_targets = [t.strip() for t in args.target.split(",") if t.strip()]
@@ -690,6 +690,8 @@ This scan involves:
             ldap_hashes=args.ldap_hashes,
             no_ldap=args.no_ldap,
             targets=quick_targets,
+            nameserver=getattr(args, "nameserver", None),
+            dns_tcp=getattr(args, "dns_tcp", False),
         )
 
     # Initialize Cache

@@ -35,7 +35,7 @@ Or just use `--opsec` which bundles all the quiet options together: `--disable l
 Instead of maintaining a host list, let TaskHound find targets for you:
 
 ```bash
-taskhound -u cloud.strife -p 'Buster$word97!' -d shinra.local --dc-ip 10.0.0.1 --auto-targets
+taskhound -u cloud.strife -p 'Buster$word97!' -d shinra.local --dc 10.0.0.1 --auto-targets
 ```
 
 ### Data Source Priority

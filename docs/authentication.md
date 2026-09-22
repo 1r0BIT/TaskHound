@@ -36,7 +36,7 @@ export KRB5CCNAME=cloud.strife.ccache
 taskhound -u cloud.strife -d shinra.local -t reactor01.shinra.local -k
 ```
 
-The `-k` flag tells TaskHound to use Kerberos. It picks up the TGT from `KRB5CCNAME`. Make sure DNS is working or use `--dc-ip` — Kerberos is famously allergic to DNS problems.
+The `-k` flag tells TaskHound to use Kerberos. It picks up the TGT from `KRB5CCNAME`. Make sure DNS is working or use `--dc` — Kerberos is famously allergic to DNS problems. Under Kerberos, pass a **hostname/FQDN** to `--dc` (e.g. `--dc dc01.corp.local`), not an IP: SMB service tickets are `cifs/<host>`, so an IP produces `KDC_ERR_S_PRINCIPAL_UNKNOWN`. (`--dc-ip` still works as a hidden alias.)
 
 If you already have a ccache from some other tool, just point `KRB5CCNAME` at it and go.
 
@@ -115,7 +115,7 @@ TaskHound validates your credentials before scanning any targets. This exists to
 
 During initialization (before any targets are touched), TaskHound makes:
 
-1. **One SMB authentication attempt** against `--dc-ip` (or the first target if no DC is specified) using your main credentials
+1. **One SMB authentication attempt** using your main credentials. For NTLM this hits `--dc` (or the first target if no DC is specified). For **Kerberos** it always targets the DC by hostname — taken from `--dc` when that's a hostname/FQDN, otherwise auto-discovered via DNS SRV (`_ldap._tcp.dc._msdcs.<domain>`) — and never a scan target. If only an IP is available under Kerberos, the SMB check is skipped with a warning (an IP can't form the `cifs/<host>` SPN)
 2. **One LDAP bind attempt** against the DC using your dedicated LDAP credentials (only if `--ldap-creds` is specified separately from main auth)
 
 If either check detects an authentication failure (`STATUS_LOGON_FAILURE`, `STATUS_ACCOUNT_LOCKED_OUT`, `STATUS_PASSWORD_EXPIRED`, Kerberos pre-auth failures, LDAP `invalidCredentials`, etc.), the tool **hard-aborts immediately** with a clear error message. No targets are scanned. No further authentication attempts are made.
@@ -126,7 +126,8 @@ Network errors (timeouts, connection refused) produce a warning but don't abort 
 
 - **Local auth** (`-d '.'`): No domain lockout policy applies to local accounts
 - **Offline mode** (`--offline`, `--offline-disk`): No network authentication at all
-- **No DC or target available**: If neither `--dc-ip` nor `-t` is specified (e.g., `--auto-targets` only), the check is skipped with a warning
+- **No DC or target available**: If neither `--dc` nor `-t` is specified (e.g., `--auto-targets` only), the check is skipped with a warning
+- **Kerberos with no DC hostname**: If Kerberos is used and no DC hostname can be determined (only an IP given, and DNS-SRV discovery fails), the SMB check is skipped with a warning
 
 ### Cost
 

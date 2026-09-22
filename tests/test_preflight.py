@@ -165,3 +165,97 @@ class TestPreflightLDAPChecks:
             )
             # No dedicated LDAP creds, so LDAP connection should NOT be created
             mock_ldap_cls.assert_not_called()
+
+
+class TestPreflightKerberosTargeting:
+    """Kerberos must validate against a DC *hostname*, never a scan target/IP.
+
+    Regression: with -k and no DC hostname, preflight used to fall back to the
+    first scan target (e.g. a targets-file path or an IP), producing bogus SMB
+    connections and KDC_ERR_S_PRINCIPAL_UNKNOWN.
+    """
+
+    @patch("taskhound.utils.network.discover_domain_controllers", return_value=[])
+    @patch("taskhound.smb.connection.smb_connect")
+    def test_kerberos_ip_only_skips_smb(self, mock_smb, _mock_dcs):
+        """Kerberos with only an IP DC (no discoverable hostname) skips the SMB check."""
+        preflight_credential_check(
+            domain="corp.local",
+            username="admin",
+            password="pass",
+            hashes=None,
+            kerberos=True,
+            dc_ip="10.0.0.1",
+            timeout=5,
+        )
+        mock_smb.assert_not_called()
+
+    @patch("taskhound.utils.network.discover_domain_controllers", return_value=[])
+    @patch("taskhound.smb.connection.smb_connect")
+    def test_kerberos_never_uses_scan_target(self, mock_smb, _mock_dcs):
+        """Kerberos must not fall back to targets[0] (the old bug)."""
+        preflight_credential_check(
+            domain="corp.local",
+            username="admin",
+            password="pass",
+            hashes=None,
+            kerberos=True,
+            dc_ip=None,
+            timeout=5,
+            targets=["some-targets-file.txt"],
+        )
+        mock_smb.assert_not_called()
+
+    @patch("taskhound.smb.connection.smb_connect")
+    def test_kerberos_uses_dc_hostname(self, mock_smb):
+        """Kerberos with a DC hostname validates against that hostname."""
+        mock_smb.return_value = MagicMock()
+        preflight_credential_check(
+            domain="corp.local",
+            username="admin",
+            password="pass",
+            hashes=None,
+            kerberos=True,
+            dc_ip="dc01.corp.local",
+            timeout=5,
+        )
+        mock_smb.assert_called_once()
+        assert mock_smb.call_args.kwargs["target"] == "dc01.corp.local"
+
+    @patch(
+        "taskhound.utils.network.discover_domain_controllers",
+        return_value=["dc01.corp.local"],
+    )
+    @patch("taskhound.smb.connection.smb_connect")
+    def test_kerberos_discovers_dc_via_dns_srv(self, mock_smb, _mock_dcs):
+        """Kerberos with no DC set auto-discovers a DC hostname via DNS SRV."""
+        mock_smb.return_value = MagicMock()
+        preflight_credential_check(
+            domain="corp.local",
+            username="admin",
+            password="pass",
+            hashes=None,
+            kerberos=True,
+            dc_ip=None,
+            timeout=5,
+            targets=["10.0.0.5"],
+        )
+        mock_smb.assert_called_once()
+        assert mock_smb.call_args.kwargs["target"] == "dc01.corp.local"
+
+    @patch("taskhound.smb.connection.smb_connect")
+    def test_ntlm_still_falls_back_to_scan_target(self, mock_smb):
+        """NTLM has no SPN constraint, so the scan-target fallback is retained."""
+        mock_smb.return_value = MagicMock()
+        preflight_credential_check(
+            domain="corp.local",
+            username="admin",
+            password="pass",
+            hashes=None,
+            kerberos=False,
+            dc_ip=None,
+            timeout=5,
+            targets=["10.0.0.5"],
+        )
+        mock_smb.assert_called_once()
+        assert mock_smb.call_args.kwargs["target"] == "10.0.0.5"

@@ -90,7 +90,13 @@ class TableHelpAction(argparse.Action):
         # Group arguments by their group
         for group in parser._action_groups:
             # Skip empty groups
-            actions = [a for a in group._group_actions if not isinstance(a, argparse._HelpAction) and not isinstance(a, TableHelpAction)]
+            actions = [
+                a
+                for a in group._group_actions
+                if not isinstance(a, argparse._HelpAction)
+                and not isinstance(a, TableHelpAction)
+                and a.help != argparse.SUPPRESS
+            ]
             if not actions:
                 continue
 
@@ -364,11 +370,19 @@ def build_parser() -> argparse.ArgumentParser:
     target = ap.add_argument_group("Target options")
     target.add_argument("-t", "--target", action=OnceOnly, help="Target(s) - single host or comma-separated list (e.g., 192.168.1.1,192.168.1.2)")
     target.add_argument("-T", "--targets-file", help="File with targets, one per line")
-    target.add_argument("--dc-ip", help="Domain controller IP (required when using Kerberos without DNS)")
+    target.add_argument(
+        "--dc",
+        dest="dc_ip",
+        metavar="HOST",
+        help="Domain controller IP, hostname, or FQDN (required for Kerberos without DNS). "
+             "Use a hostname/FQDN under Kerberos — an IP cannot form the SMB SPN.",
+    )
+    # Back-compat alias for --dc (hidden).
+    target.add_argument("--dc-ip", dest="dc_ip", help=argparse.SUPPRESS)
     target.add_argument(
         "--ns", "--nameserver",
         dest="nameserver",
-        help="DNS nameserver for lookups. If not specified, uses --dc-ip or system DNS. "
+        help="DNS nameserver for lookups. If not specified, uses --dc or system DNS. "
         "Useful when DNS server differs from DC (lab environments, split DNS).",
     )
     target.add_argument(
@@ -405,7 +419,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--dns-tcp",
         action="store_true",
         help="Force DNS queries over TCP instead of UDP. Required when using SOCKS proxies or proxychains "
-        "(UDP doesn't traverse SOCKS). Combine with --dc-ip for reliable DNS resolution through tunnels.",
+        "(UDP doesn't traverse SOCKS). Combine with --dc for reliable DNS resolution through tunnels.",
     )
     target.add_argument(
         "--auto-targets",
@@ -782,7 +796,7 @@ def validate_args(args):
             print()
 
         # LAPS requires domain credentials to query AD
-        # (--dc-ip is optional: the LDAP path auto-discovers the DC via DNS SRV when unset)
+        # (--dc is optional: the LDAP path auto-discovers the DC via DNS SRV when unset)
         if not args.domain:
             print("[!] ERROR: LAPS requires --domain for LDAP queries")
             sys.exit(1)
@@ -962,6 +976,16 @@ def validate_args(args):
         except Exception:
             if args.debug:
                 traceback.print_exc()
+
+    # Guard: -t/--target takes host(s), not a file. A value that exists on disk
+    # is almost always a targets file handed to the wrong flag (should be -T).
+    if args.target:
+        for tok in args.target.split(","):
+            tok = tok.strip()
+            if tok and os.path.isfile(tok):
+                print(f"[!] ERROR: --target got a file path ('{tok}').")
+                print("[!] -t/--target takes host(s); use -T/--targets-file for a file of targets.")
+                sys.exit(1)
 
     # Kerberos + IP check for targets list
     # Exception: LAPS mode can resolve IPs to hostnames via DNS before connecting
