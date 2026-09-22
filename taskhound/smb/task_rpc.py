@@ -92,6 +92,7 @@ class CredentialStatus(Enum):
     """
 
     VALID = "valid"  # Task ran successfully - credentials valid at LastRunTime
+    STALE = "stale"  # Task ran, but pwdLastSet > LastRunTime → password changed since last success
     VALID_RESTRICTED = "valid_restricted"  # Theoretical: password valid but restricted (never seen)
     INVALID = "invalid"  # Theoretical: wrong password (never seen via RPC)
     BLOCKED = "blocked"  # Theoretical: account blocked (never seen via RPC)
@@ -164,6 +165,7 @@ PASSWORD_VALID_CODES: set[int] = {
     0x800700C1,  # ERROR_BAD_EXE_FORMAT (HRESULT form)
     0x80070002,  # ERROR_FILE_NOT_FOUND (HRESULT form)
     0x80070005,  # E_ACCESSDENIED (HRESULT, command-level)
+    0xE0434352,  # COR_E_EXCEPTION - .NET CLR unhandled exception (command crashed, auth succeeded)
 
     # NOTE: The following codes theoretically indicate "password correct but
     # account restricted" - however, our testing shows these are NEVER returned
@@ -186,6 +188,7 @@ TASK_RUNNABLE_CODES: set[int] = {
     0x800700C1,  # ERROR_BAD_EXE_FORMAT (HRESULT)
     0x80070002,  # ERROR_FILE_NOT_FOUND (HRESULT)
     0x80070005,  # E_ACCESSDENIED (HRESULT)
+    0xE0434352,  # COR_E_EXCEPTION - .NET CLR unhandled exception
 }
 
 # =============================================================================

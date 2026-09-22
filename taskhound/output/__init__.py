@@ -27,6 +27,8 @@ def cred_status_display(
     password_analysis: str | None,
 ) -> str:
     """Human-readable credential-validation status (shared by printer + writer)."""
+    if cred_status == "stale":
+        return "STALE (password changed after last successful run)"
     if cred_status == "unknown":
         if password_analysis and "GOOD" in password_analysis.upper():
             return "LIKELY VALID (password newer than pwdLastSet)"

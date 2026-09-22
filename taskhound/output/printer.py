@@ -545,17 +545,6 @@ def format_block(
 
     # Password analysis
     if password_analysis:
-        # If credential validation shows VALID, update stale warning since we've confirmed it works
-        if (
-            cred_validation
-            and cred_validation.get("cred_password_valid") is True
-            and "could be stale" in password_analysis.lower()
-        ):
-            # Replace the stale warning with validated message
-            password_analysis = password_analysis.replace(
-                "Password could be stale",
-                "Credential validated as working"
-            )
         rows.append(("Pwd Analysis", password_analysis))
 
     # Credential validation results
@@ -584,7 +573,7 @@ def format_block(
             except (ValueError, TypeError):
                 rows.append(("Return Code", cred_code))
 
-        if cred_detail and not cred_hijackable:
+        if cred_detail and (not cred_hijackable or cred_status == "stale"):
             rows.append(("Cred Detail", cred_detail))
 
     # Find decrypted password for this user

@@ -653,6 +653,26 @@ def process_target(
                 if task_run_info.credential_status == CredentialStatus.VALID_RESTRICTED:
                     row.cred_detail = task_run_info.status_detail
 
+                # Cross-check RPC VALID against pwdLastSet: if password changed after
+                # the last successful run, the stored credentials are definitely stale.
+                # RPC can only tell us "creds worked at LastRunTime" — AD tells us if
+                # the password changed since then.
+                if (
+                    task_run_info.credential_status == CredentialStatus.VALID
+                    and task_run_info.last_run
+                    and pwd_cache
+                ):
+                    norm_user = runas.split("\\")[-1].lower() if "\\" in runas else runas.lower()
+                    pwd_last_set = pwd_cache.get(norm_user)
+                    if pwd_last_set and pwd_last_set > task_run_info.last_run:
+                        row.cred_status = CredentialStatus.STALE.value
+                        row.cred_password_valid = False
+                        row.cred_detail = (
+                            f"pwdLastSet ({pwd_last_set.strftime('%Y-%m-%d')}) is after "
+                            f"last successful run ({task_run_info.last_run.strftime('%Y-%m-%d')}) "
+                            "— stored credentials are stale"
+                        )
+
         # Resolve SID early if runas is a SID - store result for credential matching and output
         # This ensures we only resolve once per task, and the result is available for all uses
         # Skipped in OPSEC mode to avoid SMB/LSARPC and LDAP queries

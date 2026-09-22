@@ -121,7 +121,9 @@ def _format_task_table(row_dict: dict[str, Any], hostname: str | None = None) ->
         status_display = cred_status_display(cred_status, cred_valid, cred_hijackable, cred_code, password_analysis)
 
         # Color based on status
-        if cred_valid:
+        if cred_status == "stale":
+            add_field("Cred Validation", f"[red]{status_display}[/]")
+        elif cred_valid:
             add_field("Cred Validation", f"[green]{status_display}[/]")
         elif cred_status == "invalid":
             add_field("Cred Validation", f"[red]{status_display}[/]")

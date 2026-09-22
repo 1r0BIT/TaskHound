@@ -43,7 +43,7 @@ class TestCredentialStatus:
 
     def test_all_statuses_exist(self):
         """Test all expected statuses exist."""
-        expected = {"VALID", "VALID_RESTRICTED", "INVALID", "BLOCKED", "UNKNOWN"}
+        expected = {"VALID", "STALE", "VALID_RESTRICTED", "INVALID", "BLOCKED", "UNKNOWN"}
         actual = {s.name for s in CredentialStatus}
         assert actual == expected
 
@@ -469,6 +469,43 @@ class TestTaskSchedulerRPCInterpretReturnCode:
         assert valid is False
         assert hijackable is False
         assert "never executed" in detail.lower()
+
+    def test_interpret_dotnet_clr_exception(self):
+        """Test interpreting .NET CLR unhandled exception (0xE0434352).
+
+        COR_E_EXCEPTION means the command crashed with a .NET exception,
+        but authentication succeeded — the task ran.
+        """
+        last_run = datetime(2024, 12, 19)
+        status, valid, hijackable, detail = self.rpc._interpret_return_code(
+            0xE0434352, last_run
+        )
+        assert status == CredentialStatus.VALID
+        assert valid is True
+        assert hijackable is True
+
+
+class TestCredStatusDisplay:
+    """Tests for cred_status_display output function."""
+
+    def test_stale_status(self):
+        """Test STALE status displays correctly."""
+        from taskhound.output import cred_status_display
+        result = cred_status_display("stale", False, True, "0xE0434352", None)
+        assert "STALE" in result
+        assert "password changed" in result.lower()
+
+    def test_valid_not_overridden_by_stale(self):
+        """Test that a genuinely VALID status is not affected."""
+        from taskhound.output import cred_status_display
+        result = cred_status_display("valid", True, True, "0x00000000", None)
+        assert result == "VALID"
+
+    def test_unknown_with_bad_pwd_analysis(self):
+        """Test UNKNOWN + BAD password analysis shows LIKELY INVALID."""
+        from taskhound.output import cred_status_display
+        result = cred_status_display("unknown", None, None, None, "BAD: Password could be stale")
+        assert "LIKELY INVALID" in result
 
 
 class TestTaskSchedulerRPCGetTaskRunInfo:

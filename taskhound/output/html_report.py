@@ -252,8 +252,9 @@ def calculate_severity(row: Any) -> SeverityScore:
         account_disabled = True
 
     # Determine credential state
-    is_valid = cred_valid is True
-    is_outdated = cred_status == "invalid" or cred_valid is False
+    is_valid = cred_valid is True and cred_status != "stale"
+    is_stale = cred_status == "stale"
+    is_outdated = cred_status == "invalid" or (cred_valid is False and not is_stale)
     is_protected = cred_guard is True
 
     # Build factors list
@@ -277,6 +278,8 @@ def calculate_severity(row: Any) -> SeverityScore:
             factors.append("Credentials stored (DPAPI)")
     if is_valid:
         factors.append("Password confirmed valid")
+    if is_stale:
+        factors.append("Password changed after last successful run (stale)")
     if is_outdated:
         factors.append("Password outdated/invalid")
     if is_protected:
@@ -450,9 +453,10 @@ def calculate_statistics(rows: list[Any], service_rows: list[Any] | None = None)
         if decrypted and decrypted not in ("N/A", "", "-"):
             decrypted_count += 1
 
-        # Valid credentials
+        # Valid credentials (exclude stale — password changed since last run)
         cred_valid = _get_row_value(row, "cred_password_valid", None)
-        if cred_valid is True:
+        cred_status_val = str(_get_row_value(row, "cred_status", "")).lower()
+        if cred_valid is True and cred_status_val != "stale":
             valid_creds_count += 1
 
         # Calculate severity and count
@@ -2001,7 +2005,9 @@ def _generate_finding_detail(row: Any, kind: str, finding_id: str) -> str:
             detail_html += _kv("Last Run", html.escape(str(last_run)))
         if return_code:
             detail_html += _kv("Return Code", html.escape(str(return_code)))
-        if cred_valid is True:
+        if cred_status.lower() == "stale":
+            detail_html += _kv("Cred Validation", '<span style="color: var(--failure-light);">Stale (password changed after last run)</span>')
+        elif cred_valid is True:
             detail_html += _kv("Cred Validation", '<span style="color: var(--success-light);">Valid</span>')
         elif cred_valid is False:
             detail_html += _kv("Cred Validation", '<span style="color: var(--failure-light);">Invalid</span>')
