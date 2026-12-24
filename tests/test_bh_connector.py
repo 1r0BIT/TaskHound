@@ -172,6 +172,24 @@ class TestBloodHoundConnectorRunCypherQuery:
         assert result is None
 
     @patch.object(BloodHoundConnector, '__init__', lambda x, **kwargs: None)
+    def test_empty_query_404_returns_empty_result(self):
+        """Should normalize a falsey BHCE 404 response into an empty result"""
+        import requests
+
+        connector = BloodHoundConnector.__new__(BloodHoundConnector)
+        connector.bh_type = "bhce"
+        connector.authenticator = MagicMock()
+
+        mock_response = requests.Response()
+        mock_response.status_code = 404
+        mock_response._content = b'{"errors":[{"message":"resource not found"}]}'
+        connector.authenticator.request.return_value = mock_response
+
+        result = connector.run_cypher_query("MATCH (n) RETURN n")
+
+        assert result == {"data": {"data": [], "nodes": {}, "edges": [], "literals": []}}
+
+    @patch.object(BloodHoundConnector, '__init__', lambda x, **kwargs: None)
     def test_handles_request_exception(self):
         """Should handle request exceptions gracefully"""
         connector = BloodHoundConnector.__new__(BloodHoundConnector)
@@ -266,6 +284,28 @@ class TestBloodHoundConnectorQueryBHCE:
         result = connector._query_bhce()
 
         assert result is False
+
+    @patch.object(BloodHoundConnector, '__init__', lambda x, **kwargs: None)
+    def test_empty_graph_query_404_treated_as_empty_result(self):
+        """Should treat BHCE's 404 for an empty Cypher result as zero high-value users"""
+        import requests
+
+        connector = BloodHoundConnector.__new__(BloodHoundConnector)
+        connector.bh_type = "bhce"
+        connector.users_data = {}
+        connector.authenticator = MagicMock()
+
+        version_response = requests.Response()
+        version_response.status_code = 200
+        query_response = requests.Response()
+        query_response.status_code = 404
+        query_response._content = b'{"errors":[{"message":"resource not found"}]}'
+        connector.authenticator.request.side_effect = [version_response, query_response]
+
+        result = connector._query_bhce()
+
+        assert result is True
+        assert connector.users_data == {}
 
 
 class TestBloodHoundConnectorGetUsersData:

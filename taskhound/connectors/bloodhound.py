@@ -16,7 +16,7 @@ import requests
 from ..resolver import TrustInfo
 from ..utils.bh_auth import BloodHoundAuthenticator
 from ..utils.helpers import sanitize_json_string
-from ..utils.logging import debug, good, status, warn
+from ..utils.logging import debug, good, info, status, warn
 
 
 def _bhce_nodes(data: dict | None) -> dict:
@@ -104,14 +104,17 @@ class BloodHoundConnector:
         try:
             response = self.authenticator.request("POST", "/api/v2/graphs/cypher", body)
 
-            if response and response.status_code == 200:
-                return response.json()
-            elif response:
-                warn(f"BloodHound API returned status {response.status_code}: {response.text}")
-                return None
-            else:
+            if response is None:
                 # Error already logged by authenticator
                 return None
+            if response.status_code == 200:
+                return response.json()
+            if response.status_code == 404:
+                # BHCE returns 404 for Cypher queries with no matching resources.
+                debug("BloodHound Cypher query returned no matching resources")
+                return {"data": {"data": [], "nodes": {}, "edges": [], "literals": []}}
+            warn(f"BloodHound API returned status {response.status_code}: {response.text}")
+            return None
 
         except Exception as e:
             warn(f"Error executing Cypher query: {e}")
@@ -134,8 +137,9 @@ class BloodHoundConnector:
             # Test connection
             response = self.authenticator.request("GET", "/api/version")
 
-            if not response or response.status_code != 200:
-                warn(f"BloodHound connection failed - HTTP {response.status_code if response else 'No Response'}")
+            if response is None or response.status_code != 200:
+                status_code = response.status_code if response is not None else "No Response"
+                warn(f"BloodHound connection failed - HTTP {status_code}")
                 return False
 
             status(f"[+] Connected to BHCE at {self.authenticator.base_url}")
@@ -166,9 +170,18 @@ class BloodHoundConnector:
         try:
             response = self.authenticator.request("POST", "/api/v2/graphs/cypher", query_data)
 
-            if not response or response.status_code != 200:
-                warn(f"BloodHound BHCE query failed - HTTP {response.status_code if response else 'No Response'}")
-                if response and response.status_code == 400:
+            if response is None:
+                warn("BloodHound BHCE query failed - No Response")
+                return False
+
+            if response.status_code == 404:
+                # BHCE returns 404 when a Cypher query has no matching resources.
+                info("No high-value users matched in BHCE; continuing with an empty result set")
+                return True
+
+            if response.status_code != 200:
+                warn(f"BloodHound BHCE query failed - HTTP {response.status_code}")
+                if response.status_code == 400:
                     warn("Query format error - check Cypher syntax")
                 return False
 

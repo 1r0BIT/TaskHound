@@ -287,7 +287,7 @@ def _wait_for_job_completion(
 
         try:
             status_response = authenticator.request("GET", "/api/v2/file-upload?skip=0&limit=100")
-            if not status_response:
+            if status_response is None:
                 warn("Failed to get job status")
                 continue
 
@@ -387,7 +387,7 @@ def _upload_file(
     try:
         # Start upload job
         job_response = authenticator.request("POST", "/api/v2/file-upload/start", {})
-        if not job_response:
+        if job_response is None:
             warn("Failed to start upload job")
             return False
 
@@ -412,7 +412,7 @@ def _upload_file(
                 headers={"Content-Type": "application/json"}
             )
 
-            if not upload_response:
+            if upload_response is None:
                 warn("Failed to upload file content")
                 return False
 
@@ -420,7 +420,7 @@ def _upload_file(
 
             # End job
             end_response = authenticator.request("POST", f"/api/v2/file-upload/{job_id}/end")
-            if not end_response:
+            if end_response is None:
                 warn("Failed to end upload job")
                 return False
 
