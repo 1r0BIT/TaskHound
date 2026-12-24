@@ -19,10 +19,10 @@ All notable changes to TaskHound will be documented in this file.
   - `--no-loot` / `--no-lsa` → `--loot {off,files,full}`
   - `--bh-opengraph` / `--bh-no-upload` → `--opengraph {off,generate,upload}` (adds a real hard-`off`)
   - `--ldap-user` / `--ldap-password` / `--ldap-domain` → `--ldap-creds '[DOMAIN/]USER[:PASSWORD]'` (`--ldap-hashes` unchanged)
-  - `--no-ldap`, `--no-rpc`, `--no-validate-creds`, `--no-backup`, `--no-summary`, `--no-confirm`, `--no-preflight`, `--no-cache` → `--disable <subsystems>` / `--enable <subsystems>` (comma-separated; tokens: `ldap,rpc,validate-creds,backup,confirm,preflight,cache,summary`)
+  - `--no-ldap`, `--no-rpc`, `--no-credguard`, `--no-validate-creds`, `--no-backup`, `--no-summary`, `--no-confirm`, `--no-preflight`, `--no-cache` → `--disable <subsystems>` / `--enable <subsystems>` (comma-separated; tokens: `ldap,rpc,credguard,validate-creds,backup,confirm,preflight,cache,summary`)
   - `--cache-ttl`, `--bh-timeout` → config-file only (`[cache].ttl`, `[bloodhound].timeout`)
-- **Credential Guard detection removed.** `--no-credguard`, the `credguard` subsystem token, and the `credential_guard` task/service fields are gone. Credential Guard does not protect against TaskHound's DPAPI/LSA extraction path, so HTML reports no longer downgrade TIER-0/PRIV severity or claim protection.
-- **`--opsec` is now a declarative preset** over the subsystem model (disables `ldap,rpc,validate-creds` + `--loot off` + `--threads 1`); layer `--enable` to override a single subsystem (e.g. `--opsec --enable ldap`).
+- **Credential Guard detection and risk downgrade restored.** Detection covers explicit `LsaCfgFlags`/`IsolatedUserMode`, Windows 11 22H2 / Server 2025 default `LsaCfgFlagsDefault`, and DeviceGuard `CredentialGuard\Enabled`. Stored Task Scheduler passwords protected as `LSAISO_DATA_BLOB` are reported as unavailable offline (never decoded as garbage), while TIER-0/PRIV stored-credential findings are downgraded one level in the HTML risk matrix to reflect residual task-hijack risk. `credential_guard` is present in task/service JSON, CSV, console, and HTML outputs.
+- **`--opsec` is now a declarative preset** over the subsystem model (disables `ldap,rpc,credguard,validate-creds` + `--loot off` + `--threads 1`); layer `--enable` to override a single subsystem (e.g. `--opsec --enable ldap`).
 - **Config-file (TOML) changes.** Removed keys: `[bloodhound].type`, `[bloodhound.opengraph].enabled`/`no_upload`, `[opsec].no_ldap`/`no_rpc`, `[ldap].no_ldap`, `[cache].enabled`, `[credential_validation]`, `[output].no_backup`/`no_summary`/`no_confirm`. New: `[opsec].disable`/`enable` lists and `[bloodhound.opengraph].mode`. See `config/taskhound.toml.example`.
 - **`--dc-ip` is no longer required in LAPS mode** — the DC is auto-discovered via DNS SRV (honoring `--nameserver`/`--dns-tcp`); `--dc-ip` still works as an override.
 
@@ -36,11 +36,10 @@ All notable changes to TaskHound will be documented in this file.
 
 - The `neo4j` dependency (smaller install footprint; the bolt driver was its only consumer).
 - ~340 lines of legacy connector code and ~260 lines of legacy tests. The BHCE REST connector is unchanged and loses no capability.
-- Credential Guard remote-registry detection (`smb/credguard.py`) and its `credential_guard` output/CSV/HTML fields.
 
 ### Migration
 
-`--legacy` → BloodHound CE + `--bh-live` · `--no-X` → `--disable X` · `--no-loot`/`--no-lsa` → `--loot` · `--bh-opengraph`/`--bh-no-upload` → `--opengraph` · `--ldap-user`/`-password`/`-domain` → `--ldap-creds` · `--cache-ttl`/`--bh-timeout` → `taskhound.toml` · Credential Guard detection removed. **Offline mode and `--bh-data` import are unaffected.**
+`--legacy` → BloodHound CE + `--bh-live` · `--no-X` → `--disable X` · `--no-loot`/`--no-lsa` → `--loot` · `--bh-opengraph`/`--bh-no-upload` → `--opengraph` · `--ldap-user`/`-password`/`-domain` → `--ldap-creds` · `--cache-ttl`/`--bh-timeout` → `taskhound.toml`. **Offline mode and `--bh-data` import are unaffected.**
 
 ---
 

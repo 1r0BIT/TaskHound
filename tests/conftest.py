@@ -36,6 +36,7 @@ def live_config():
     Load live test configuration from file.
 
     Create a file: tests/live_test_config.json based on live_test_config.json.example
+    (the example is tracked; the filled config is gitignored).
     """
     config_file = Path(__file__).parent / "live_test_config.json"
 
@@ -65,8 +66,34 @@ def target_dc(live_config):
 
 @pytest.fixture
 def target_client(live_config):
-    """Get test client target from config."""
-    return live_config["targets"]["testclient"]
+    """Get test client target from config (legacy alias for win11)."""
+    targets = live_config["targets"]
+    return targets.get("testclient") or targets["win11"]
+
+
+@pytest.fixture
+def target_win11(live_config):
+    """Get Windows 11 workstation target from config."""
+    return live_config["targets"]["win11"]
+
+
+@pytest.fixture
+def target_srv25(live_config):
+    """Get Windows Server 2025 target from config."""
+    return live_config["targets"]["srv25"]
+
+
+@pytest.fixture
+def target_srv16(live_config):
+    """Get Windows Server 2016 target from config."""
+    return live_config["targets"]["srv16"]
+
+
+@pytest.fixture
+def target_clients(live_config):
+    """Get all non-DC Windows targets from config."""
+    targets = live_config["targets"]
+    return [targets[key] for key in ("win11", "srv25", "srv16") if key in targets]
 
 
 @pytest.fixture

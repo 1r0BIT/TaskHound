@@ -75,6 +75,7 @@ class ServiceRow:
         state: Running/Stopped/Paused/etc.
         is_gmsa: Whether this is a Group Managed Service Account
         is_disabled_account: Whether the AD account is disabled
+        credential_guard: Whether Credential Guard is detected on the host
         decrypted_password: Plaintext password from LSA secret extraction
         lsa_secret_name: The _SC_<ServiceName> registry key
     """
@@ -106,6 +107,7 @@ class ServiceRow:
     is_disabled_account: bool = False
 
     # Credential state
+    credential_guard: bool | None = None
     decrypted_password: str | None = None
     lsa_secret_name: str | None = None
 

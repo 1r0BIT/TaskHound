@@ -6,6 +6,7 @@ from taskhound.dpapi.decryptor import (
     DPAPIDecryptor,
     MasterkeyInfo,
     ScheduledTaskCredential,
+    _is_credential_guard_protected,
     _parse_credential_blob,
 )
 from taskhound.utils.helpers import is_guid
@@ -285,7 +286,7 @@ class TestParseCredentialBlob:
     """
 
     @staticmethod
-    def _build_credential_blob(target: str, username: str, password: str) -> bytes:
+    def _build_credential_blob(target: str, username: str, password: str | bytes) -> bytes:
         """Lay out a CREDENTIAL_BLOB as raw bytes (the production parse path).
 
         Hand-built because impacket's CREDENTIAL_BLOB has a duplicate 'Unknown3'
@@ -296,7 +297,8 @@ class TestParseCredentialBlob:
         def u16(s: str) -> bytes:
             return s.encode("utf-16-le") + b"\x00\x00"
 
-        tgt, usr, pwd = u16(target), u16(username), u16(password)
+        tgt, usr = u16(target), u16(username)
+        pwd = password if isinstance(password, bytes) else u16(password)
         return b"".join([
             struct.pack("<L", 0),  # Flags
             struct.pack("<L", 0),  # Size
@@ -329,6 +331,42 @@ class TestParseCredentialBlob:
         assert cred.task_name == "Task:{AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE}"
         assert cred.blob_path == "ABC123"
         assert cred.target == "Domain:batch=TaskScheduler:Task:{AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE}"
+        assert cred.credential_guard is False
+
+    def test_credential_guard_protected_password_is_not_decoded(self):
+        """Credential Guard envelope in Unknown3 must not be emitted as garbage."""
+        import struct
+
+        secret_len = 26
+        envelope = bytearray(0x6E + secret_len)
+        struct.pack_into("<I", envelope, 0, len(envelope))
+        envelope[8:16] = b"\x0a\x00\x00\x00\x64\x00\x00\x00"
+        struct.pack_into("<I", envelope, 0x60, secret_len)
+        envelope[0x64:0x6E] = b"Credential"
+        envelope[0x6E:] = b"\xAA" * secret_len
+
+        assert _is_credential_guard_protected(bytes(envelope))
+        raw = self._build_credential_blob(
+            "Domain:batch=TaskScheduler:Task:{AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE}",
+            "LUDUS\\TH_TaskUser1",
+            bytes(envelope),
+        )
+        cred = _parse_credential_blob(raw, blob_path="protected")
+        assert cred.username == "LUDUS\\TH_TaskUser1"
+        assert cred.password is None
+        assert cred.credential_guard is True
+
+    def test_plaintext_password_is_not_flagged_as_credential_guard(self):
+        """Normal UTF-16LE passwords stay outside the protected format."""
+        raw = self._build_credential_blob(
+            "Domain:batch=TaskScheduler:Task:{AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE}",
+            "LUDUS\\TH_TaskUser1",
+            "P@ssw0rd1337.",
+        )
+        cred = _parse_credential_blob(raw, blob_path="plain")
+        assert cred.password == "P@ssw0rd1337."
+        assert cred.credential_guard is False
+        assert not _is_credential_guard_protected("P@ssw0rd1337.".encode("utf-16-le"))
 
     def test_provided_task_name_is_preserved(self):
         """An explicit task_name is not overwritten by the Target GUID."""

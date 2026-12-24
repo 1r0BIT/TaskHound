@@ -72,7 +72,7 @@ This is marginally better than plaintext in a file. Not great, but better. For p
 |---------|---------------|
 | `[authentication]` | Username, domain, password, hashes, kerberos, AES key |
 | `[target]` | DC IP, nameserver, threads, timeout, rate limiting, jitter |
-| `[scanning]` | Offline mode, include/exclude filters |
+| `[scanning]` | Offline mode, include/exclude filters, credential guard detection |
 | `[opsec]` | Subsystem disable/enable lists, full OPSEC toggle |
 | `[cache]` | SQLite cache settings, TTL |
 | `[laps]` | LAPS toggle, custom admin username, force flag |

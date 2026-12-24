@@ -157,6 +157,50 @@ def test_all_service_rows_defined_before_exports():
     )
 
 
+def test_ldap_domain_sid_placeholder_does_not_mark_hv_loaded():
+    """Domain-SID-only HV placeholder must not block LDAP tier0/pwd fallbacks."""
+    from taskhound import cli
+    from taskhound.utils.logging import set_verbosity
+
+    captured = {}
+
+    def fake_process_target(target, all_rows, **kwargs):
+        captured["hv"] = kwargs.get("hv")
+        return [], None
+
+    old_argv = sys.argv
+    try:
+        sys.argv = [
+            "taskhound",
+            "-u", "Administrator", "-p", "password", "-d", "ludus.domain",
+            "-t", "10.0.0.10", "--dc", "10.0.0.11",
+            "--loot", "off", "--opengraph", "off", "--threads", "1",
+            "--disable", "confirm,rpc,validate-creds",
+        ]
+
+        with patch.object(cli, "print_banner"), \
+             patch.object(cli, "preflight_credential_check"), \
+             patch.object(cli, "init_cache", return_value=MagicMock()), \
+             patch(
+                 "taskhound.resolver.fetch_known_domain_sids_via_ldap",
+                 return_value={"S-1-5-21-1": MagicMock(is_intra_forest=True)},
+             ), \
+             patch("taskhound.resolver.set_netbios_ldap_credentials"), \
+             patch("taskhound.resolver.prefetch_computer_sids"), \
+             patch.object(cli, "process_target", side_effect=fake_process_target), \
+             patch.object(cli, "_handle_exports", return_value=None), \
+             patch.object(cli, "_handle_opengraph"):
+            cli.main()
+    finally:
+        sys.argv = old_argv
+        set_verbosity(False, False)
+
+    hv = captured.get("hv")
+    assert hv is not None
+    assert hv.hv_domain_sids
+    assert hv.loaded is False
+
+
 def test_offline_mode_no_nameError_on_service_rows(tmp_path):
     """Verify the offline code path does not crash with NameError on all_service_rows.
 

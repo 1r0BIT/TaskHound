@@ -15,9 +15,9 @@ from .utils.helpers import is_ipv4
 
 # Subsystems that --disable/--enable and the --opsec preset toggle. Each maps 1:1
 # to a derived engine flag in validate_args().
-SUBSYSTEMS = ("ldap", "rpc", "validate-creds", "backup", "confirm", "preflight", "cache", "summary")
+SUBSYSTEMS = ("ldap", "rpc", "credguard", "validate-creds", "backup", "confirm", "preflight", "cache", "summary")
 # Subsystems the --opsec preset turns off (plus threads=1 and --loot off, handled inline).
-OPSEC_DISABLE = ("ldap", "rpc", "validate-creds")
+OPSEC_DISABLE = ("ldap", "rpc", "credguard", "validate-creds")
 
 
 def _parse_subsystems(value, flag: str) -> list[str]:
@@ -543,7 +543,7 @@ def build_parser() -> argparse.ArgumentParser:
     scan.add_argument(
         "--opsec",
         action="store_true",
-        help="OPSEC preset: disable ldap,rpc,validate-creds + --loot off + sequential scanning (--threads 1). "
+        help="OPSEC preset: disable ldap,rpc,credguard,validate-creds + --loot off + sequential scanning (--threads 1). "
         "Layer --enable to re-enable a specific subsystem (e.g. --opsec --enable ldap). "
         "Tip: combine with --jitter for randomized timing between hosts.",
     )
@@ -758,6 +758,7 @@ def validate_args(args):
     args.no_preflight = "preflight" in disabled
     args.no_cache = "cache" in disabled
     args.no_summary = "summary" in disabled
+    args.credguard_detect = "credguard" not in disabled
     args.validate_creds = "validate-creds" not in disabled
     args.backup = "backup" not in disabled
 
@@ -765,8 +766,9 @@ def validate_args(args):
     args.loot = args.loot_mode != "off"
     args.no_lsa = args.loot_mode != "full"
 
-    # rpc disabled implies no cred-validation (requires RPC)
+    # rpc disabled implies no credguard / no cred-validation (both require RPC)
     if args.no_rpc:
+        args.credguard_detect = False
         args.validate_creds = False
 
     # Handle LAPS + OPSEC compatibility
@@ -790,7 +792,7 @@ def validate_args(args):
             print("[!] WARNING: --laps enabled with --force-laps despite LDAP restrictions")
             print("[!] LAPS LDAP queries may be audited (Event ID 4662)")
             if args.no_rpc:
-                print("[!] RPC operations remain disabled (LSARPC, credential validation)")
+                print("[!] RPC operations remain disabled (LSARPC, CredGuard, credential validation)")
             print()
 
         # LAPS requires domain credentials to query AD

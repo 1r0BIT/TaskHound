@@ -30,7 +30,8 @@ tests/test_data/*_live.json
 # Copilot instructions (may contain sensitive context)
 .github/copilot-instructions.md
 
-# Claude Code
+# Claude Code/Agents
+AGENTS.md
 CLAUDE.md
 .claude/
 

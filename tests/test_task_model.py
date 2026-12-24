@@ -43,6 +43,7 @@ class TestTaskRowBasic:
         assert row.runas is None
         assert row.command is None
         assert row.credentials_hint is None
+        assert row.credential_guard is None
         assert row.cred_status is None
 
     def test_full_construction(self):
@@ -61,11 +62,13 @@ class TestTaskRowBasic:
             logon_type="Password",
             enabled="true",
             credentials_hint="stored_credentials",
+            credential_guard=False,
             password_analysis="HIGH: Password older than task",
         )
         assert row.host == "DC.example.com"
         assert row.type == "TIER-0"
         assert row.reason == "Domain Admin"
+        assert row.credential_guard is False
 
 
 class TestTaskRowToDict:
@@ -100,7 +103,7 @@ class TestTaskRowToDict:
             "command", "arguments", "author",
             "date", "logon_type", "enabled", "trigger_type", "start_boundary",
             "interval", "duration", "days_interval", "credentials_hint",
-            "cred_status", "cred_password_valid",
+            "credential_guard", "cred_status", "cred_password_valid",
             "cred_hijackable", "cred_last_run", "cred_return_code", "cred_detail",
             "decrypted_password"
         }
@@ -115,6 +118,12 @@ class TestTaskRowToDict:
         d = row.to_dict()
 
         assert d["cred_password_valid"] is True
+
+    def test_can_set_credential_guard(self):
+        row = TaskRow(host="host", path="path")
+        row.credential_guard = True
+        assert row.credential_guard is True
+        assert row.to_dict()["credential_guard"] is True
 
 
 class TestTaskRowFromMeta:

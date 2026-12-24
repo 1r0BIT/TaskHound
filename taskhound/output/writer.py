@@ -145,6 +145,13 @@ def _format_task_table(row_dict: dict[str, Any], hostname: str | None = None) ->
             except (ValueError, TypeError):
                 add_field("Return Code", code)
 
+    # Credential Guard status - show both enabled and disabled states
+    if row_dict.get("credential_guard") is not None:
+        if row_dict["credential_guard"]:
+            add_field("Cred Guard", "[red]ENABLED[/] - stored password unavailable offline; task remains hijackable")
+        else:
+            add_field("Cred Guard", "[green]DISABLED[/] - DPAPI extraction possible")
+
     if row_dict.get("reason"):
         add_field("Reason", row_dict["reason"])
 
@@ -455,6 +462,7 @@ _TASK_CSV_FIELDS = [
     "days_interval",
     "reason",
     "credentials_hint",
+    "credential_guard",
     "password_analysis",
     "cred_status",
     "cred_password_valid",
@@ -481,6 +489,7 @@ _SERVICE_CSV_FIELDS = [
     "is_gmsa",
     "is_disabled_account",
     "reason",
+    "credential_guard",
     "password_analysis",
     "decrypted_password",
     "lsa_secret_name",

@@ -86,12 +86,35 @@ class ScheduledTaskCredential:
         username: str | None = None,
         password: str | None = None,
         target: str | None = None,
+        credential_guard: bool = False,
     ):
         self.task_name = task_name
         self.blob_path = blob_path
         self.username = username
         self.password = password
         self.target = target
+        self.credential_guard = credential_guard
+
+
+def _is_credential_guard_protected(data: bytes) -> bool:
+    """Return True for Credential Guard-protected credential password blobs.
+
+    On Credential Guard-enabled Windows (observed on Windows Server 2025),
+    task credentials store a protected envelope in CREDENTIAL_BLOB.Unknown3
+    instead of the plaintext UTF-16LE password. Layout has a little-endian
+    total length, fixed 0x0a/0x64 header fields, ASCII "Credential" at 0x64,
+    and a ciphertext whose length equals the original password byte length.
+    The password cannot be decrypted offline without Credential Guard's VBS
+    key; callers must not decode the envelope as a UTF-16 password.
+    """
+    if len(data) < 0x6E:
+        return False
+    total_len = int.from_bytes(data[:4], "little")
+    return (
+        total_len == len(data)
+        and data[8:16] == b"\x0a\x00\x00\x00\x64\x00\x00\x00"
+        and data[0x64:0x6E] == b"Credential"
+    )
 
 
 def _decrypt_dpapi_blob(blob_bytes: bytes, masterkey: MasterkeyInfo) -> bytes | None:
@@ -175,15 +198,26 @@ def _parse_credential_blob(
 
     username = None
     password = None
+    credential_guard = False
     # Username field (not UserName!) holds domain\username in UTF-16LE
     if cred_blob["Username"]:
         username = cred_blob["Username"].decode("utf-16-le", errors="ignore").rstrip("\x00")
-    # Password is stored in the Unknown3 field (UTF-16LE)
-    if cred_blob["Unknown3"]:
-        password = cred_blob["Unknown3"].decode("utf-16-le", errors="ignore").rstrip("\x00")
+    # Password is stored in the Unknown3 field (UTF-16LE), or replaced by a
+    # Credential Guard-protected envelope when VBS/Credential Guard is active.
+    raw_password = cred_blob["Unknown3"]
+    if raw_password:
+        if _is_credential_guard_protected(raw_password):
+            credential_guard = True
+        else:
+            password = raw_password.decode("utf-16-le", errors="ignore").rstrip("\x00")
 
     return ScheduledTaskCredential(
-        task_name=task_name, blob_path=blob_path, username=username, password=password, target=target_str or target
+        task_name=task_name,
+        blob_path=blob_path,
+        username=username,
+        password=password,
+        target=target_str or target,
+        credential_guard=credential_guard,
     )
 
 
@@ -325,7 +359,13 @@ class DPAPIDecryptor:
                 return ScheduledTaskCredential(task_name=task_name, blob_path=blob_path, target=target)
 
             cred = _parse_credential_blob(decrypted, blob_path, task_name, target)
-            logging.info(f"Successfully decrypted credential for task: {cred.task_name}")
+            if cred.credential_guard:
+                logging.info(
+                    "Credential is Credential Guard-protected; password cannot be decrypted offline "
+                    f"(user={cred.username}, task={cred.task_name or blob_path})"
+                )
+            else:
+                logging.info(f"Successfully decrypted credential for task: {cred.task_name}")
             return cred
 
         except Exception as e:

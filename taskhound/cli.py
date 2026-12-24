@@ -628,12 +628,14 @@ def main():
 
     validate_args(args)
 
-    # Adult check for noisy operations (LSA extraction)
-    has_noisy_ops = args.loot and not args.no_lsa
+    # Adult check for noisy operations (CredGuard + LSA extraction)
+    has_noisy_ops = args.credguard_detect or (args.loot and not args.no_lsa)
     if has_noisy_ops and not args.no_confirm:
         noisy_items = []
         if args.loot and not args.no_lsa:
             noisy_items.append("  [dim]•[/] [bold]LSA secret extraction[/] via Remote Registry ([cyan]\\pipe\\winreg[/]) — reads SECURITY hive keys")
+        if args.credguard_detect:
+            noisy_items.append("  [dim]•[/] Credential Guard detection via Remote Registry ([cyan]\\pipe\\winreg[/])")
         noisy_items.append("  [dim]•[/] Starting/stopping the [cyan]RemoteRegistry[/] service on targets")
 
         noisy_list = "\n".join(noisy_items)
@@ -646,6 +648,7 @@ This scan involves:
 
 [dim]To reduce noise:[/]
   [green]--loot files[/]   Collect DPAPI blobs but skip LSA extraction (most noisy)
+  [green]--disable credguard[/]  Skip Credential Guard detection
   [green]--loot off[/]      Skip all credential extraction
   [green]--opsec[/]         Disable all noisy operations at once
 
@@ -656,7 +659,7 @@ This scan involves:
         console.print()
         try:
             if not Confirm.ask("[yellow]Are you an adult?[/]", default=False):
-                console.print("[blue][*][/] Aborted. Re-run with --loot off or --opsec for stealth mode.")
+                console.print("[blue][*][/] Aborted. Re-run with --disable credguard or --opsec for stealth mode.")
                 sys.exit(0)
             console.print()  # Blank line after confirmation
         except (KeyboardInterrupt, EOFError):
@@ -800,9 +803,10 @@ This scan involves:
         )
         if domain_sids:
             if hv is None:
-                # Create empty HV loader just to hold domain SIDs
+                # Create empty HV loader just to hold domain SIDs. Do not mark it
+                # loaded: loaded=True means user/high-value data is available and
+                # would suppress LDAP tier0_cache and pwdLastSet fallbacks.
                 hv = HighValueLoader("")
-                hv.loaded = True
             # LDAP data has TrustInfo with is_intra_forest from trustAttributes
             hv.hv_domain_sids = domain_sids
             intra_count = sum(1 for t in domain_sids.values() if hasattr(t, 'is_intra_forest') and t.is_intra_forest)
@@ -1022,6 +1026,7 @@ This scan involves:
             "debug": args.debug,
             "show_unsaved_creds": args.unsaved_creds,
             "backup_dir": online_backup_dir,
+            "credguard_detect": args.credguard_detect,
             "no_ldap": args.no_ldap,
             "no_rpc": args.no_rpc,
             "loot": args.loot,

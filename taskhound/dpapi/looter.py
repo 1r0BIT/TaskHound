@@ -65,13 +65,19 @@ class CredentialLooter:
         # Step 3: Download and decrypt all credential blobs
         logging.info("[*] Downloading and decrypting credential blobs...")
         self._decrypt_all_credentials()
-        logging.info(f"[+] Decrypted {len(self.credentials)} credentials")
+        decrypted_count = sum(1 for c in self.credentials if c.password is not None)
+        protected_count = sum(1 for c in self.credentials if getattr(c, "credential_guard", False) is True)
+        logging.info(f"[+] Decrypted {decrypted_count} credentials")
+        if protected_count:
+            logging.info(
+                f"[!] {protected_count} credential(s) are protected by Credential Guard and cannot be decrypted offline"
+            )
 
         # Step 4: Associate credentials with tasks
         logging.info("[*] Associating credentials with tasks...")
         self._associate_credentials_with_tasks()
 
-        logging.info(f"[+] Credential looting complete! Found {len(self.credentials)} decrypted credentials")
+        logging.info(f"[+] Credential looting complete! Found {decrypted_count} decrypted credentials")
         return self.credentials
 
     def _enumerate_tasks(self) -> None:
@@ -146,7 +152,12 @@ class CredentialLooter:
 
                     if result and result.username:
                         self.credentials.append(result)
-                        logging.debug(f"Decrypted credential: {result.username} from blob {cred_file}")
+                        if getattr(result, "credential_guard", False) is True:
+                            logging.debug(
+                                f"Credential Guard-protected credential for {result.username} from blob {cred_file}"
+                            )
+                        else:
+                            logging.debug(f"Decrypted credential: {result.username} from blob {cred_file}")
                     else:
                         logging.debug(f"Failed to decrypt blob {cred_file} (no matching masterkey?)")
 

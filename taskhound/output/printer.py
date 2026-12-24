@@ -452,6 +452,7 @@ def format_block(
     concise: bool = False,
     cred_validation: dict[str, Any] | None = None,
     resolved_runas: str | None = None,
+    credential_guard: bool | None = None,
     cache_manager=None,
 ) -> list[str]:
     """
@@ -606,6 +607,18 @@ def format_block(
         if gmsa_hint:
             rows.append(("gMSA Hint", gmsa_hint))
 
+    # Credential Guard status (shown when credguard_detect is enabled, which is default)
+    if credential_guard is not None:
+        if credential_guard:
+            rows.append(
+                (
+                    "Cred Guard",
+                    "[red]ENABLED[/] - stored password unavailable offline; task remains hijackable",
+                )
+            )
+        else:
+            rows.append(("Cred Guard", "[green]DISABLED[/] - DPAPI extraction possible"))
+
     # Reason for privileged tasks
     if kind in ["TIER-0", "PRIV"]:
         if extra_reason:
@@ -659,6 +672,7 @@ def format_service_block(
     password_analysis: str | None = None,
     decrypted_password: str | None = None,
     resolved_runas: str | None = None,
+    credential_guard: bool | None = None,
 ) -> list[str]:
     """
     Format a Windows service finding for rich console output.
@@ -690,6 +704,8 @@ def format_service_block(
         rows.append(("Pwd Analysis", password_analysis))
     if decrypted_password:
         rows.append(("Decrypted Pwd", decrypted_password))
+    if credential_guard is True:
+        rows.append(("Cred Guard", "DETECTED - stored password unavailable offline"))
 
     # Use the same table renderer as tasks
     print_service_table(kind, service_name, rows, hostname=hostname)

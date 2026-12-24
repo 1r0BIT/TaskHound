@@ -39,8 +39,8 @@ _WIN32_SERVICE_TYPES = (
 def _close_dce_pipe(dce) -> None:
     """Close named-pipe file handle without disrupting the SMB connection.
 
-    Closes only the named-pipe file handle on the IPC$ tree, leaving the
-    SMB connection's tree connected for later pipes.
+    Replicates the pattern from smb/credguard.py — closes only the file
+    handle on the IPC$ tree, leaving the tree connected for later pipes.
     """
     tp = dce.get_rpc_transport()
     smb_conn = tp.get_smb_connection()

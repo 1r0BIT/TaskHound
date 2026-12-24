@@ -8,6 +8,7 @@
 import contextlib
 import os
 import traceback
+from datetime import UTC, datetime
 from typing import Any
 
 from impacket.smbconnection import SessionError
@@ -39,6 +40,7 @@ from ..smb.connection import (
     smb_login,
     smb_negotiate,
 )
+from ..smb.credguard import check_credential_guard
 from ..smb.task_rpc import CredentialStatus, TaskRunInfo
 from ..smb.tasks import crawl_tasks, smb_listdir
 from ..utils.credentials import find_password_for_user
@@ -81,6 +83,13 @@ def _match_decrypted_password(runas: str, decrypted_creds: list, resolved_runas:
     return find_password_for_user(username, decrypted_creds, resolved_runas)
 
 
+def _is_password_newer_than_last_run(pwd_last_set: datetime, last_run: datetime) -> bool:
+    """Compare pwdLastSet and Task Scheduler last_run across naive/aware datetimes."""
+    pwd_last_set_utc = pwd_last_set.replace(tzinfo=UTC) if pwd_last_set.tzinfo is None else pwd_last_set.astimezone(UTC)
+    last_run_utc = last_run.replace(tzinfo=UTC) if last_run.tzinfo is None else last_run.astimezone(UTC)
+    return pwd_last_set_utc > last_run_utc
+
+
 def process_target(
     target: str,
     all_rows: list[TaskRow],
@@ -92,6 +101,7 @@ def process_target(
     debug: bool = False,
     show_unsaved_creds: bool = False,
     backup_dir: str | None = None,
+    credguard_detect: bool = False,
     no_ldap: bool = False,
     no_rpc: bool = False,
     loot: bool = False,
@@ -120,6 +130,7 @@ def process_target(
         debug: Enable debug output
         show_unsaved_creds: Show tasks without saved credentials
         backup_dir: Directory to backup raw XML files
+        credguard_detect: Detect Credential Guard via Remote Registry (requires RPC)
         no_ldap: Disable LDAP SID resolution
         no_rpc: Disable RPC operations (LSARPC SID lookup, cred validation)
         loot: Enable DPAPI credential looting
@@ -156,6 +167,8 @@ def process_target(
     laps_result: bool | LAPSFailure | None = None
 
     status(f"[Collecting] {target} ...")
+
+    credguard_status: bool | None = None
 
     # Log stealth status based on which flags are active
     if no_ldap and no_rpc:
@@ -327,6 +340,23 @@ def process_target(
         if not no_rpc:
             from ..smb.local_users import enumerate_local_users
             enumerate_local_users(smb, server_fqdn)
+
+        # Credential Guard detection (requires Remote Registry). When full loot
+        # is requested, detection runs inside LSA extraction so RemoteRegistry
+        # is only started/stopped once.
+        if credguard_detect and not no_rpc and not (loot and not no_lsa):
+            credguard_status = check_credential_guard(smb, target)
+            if credguard_status is True:
+                warn(
+                    f"{target}: Credential Guard detected - stored Task Scheduler passwords cannot be "
+                    "decrypted offline (tasks remain hijackable)"
+                )
+            elif credguard_status is False:
+                log_debug(f"{target}: Credential Guard not detected")
+            else:
+                log_debug(f"{target}: Credential Guard status unknown (Remote Registry service likely disabled)")
+        elif credguard_detect and no_rpc:
+            log_debug(f"{target}: Skipping Credential Guard check (--no-rpc mode)")
     except Exception as e:
         if debug:
             traceback.print_exc()
@@ -515,7 +545,19 @@ def process_target(
             server_fqdn or target,
             kerberos=kerberos,
             dc_host=dc_ip,
+            detect_credential_guard=credguard_detect and not no_rpc,
         )
+        if credguard_detect and not no_rpc and lsa_result is not None:
+            credguard_status = lsa_result.credential_guard
+            if credguard_status is True:
+                warn(
+                    f"{target}: Credential Guard detected - stored Task Scheduler passwords cannot be "
+                    "decrypted offline (tasks remain hijackable)"
+                )
+            elif credguard_status is False:
+                log_debug(f"{target}: Credential Guard not detected")
+            else:
+                log_debug(f"{target}: Credential Guard status unknown")
 
         # Auto-feed DPAPI userkey for task credential decryption
         if lsa_result.dpapi_userkey and not dpapi_key:
@@ -638,7 +680,7 @@ def process_target(
                 ):
                     norm_user = runas.split("\\")[-1].lower() if "\\" in runas else runas.lower()
                     pwd_last_set = pwd_cache.get(norm_user)
-                    if pwd_last_set and pwd_last_set > task_run_info.last_run:
+                    if pwd_last_set and _is_password_newer_than_last_run(pwd_last_set, task_run_info.last_run):
                         row.cred_status = CredentialStatus.STALE.value
                         row.cred_password_valid = False
                         row.cred_detail = (
@@ -715,6 +757,7 @@ def process_target(
         if decrypted_creds:
             row.decrypted_password = _match_decrypted_password(runas, decrypted_creds, row.resolved_runas)
 
+        row.credential_guard = credguard_status
         # Determine if the task stores credentials or runs with token/S4U (no saved credentials)
         logon_type = (meta.get("logon_type") or "").strip()
         no_saved_creds = (not logon_type) or logon_type.lower() in (
@@ -783,6 +826,7 @@ def process_target(
                     concise=concise,
                     cred_validation=row.to_dict() if row.cred_status else None,
                     resolved_runas=row.resolved_runas,
+                    credential_guard=credguard_status,
                     cache_manager=cache,
                 )
             )
@@ -819,6 +863,7 @@ def process_target(
                     concise=concise,
                     cred_validation=row.to_dict() if row.cred_status else None,
                     resolved_runas=row.resolved_runas,
+                    credential_guard=credguard_status,
                     cache_manager=cache,
                 )
             )
@@ -860,6 +905,7 @@ def process_target(
             target_ip=target,
             computer_sid=server_sid,
             local_accounts=local_accounts,
+            credguard_status=credguard_status,
             hv=hv,
             bh_connector=bh_connector,
             no_ldap=no_ldap,
@@ -929,6 +975,7 @@ def process_target(
                         reason=svc_row.reason,
                         password_analysis=svc_row.password_analysis,
                         resolved_runas=svc_row.resolved_runas,
+                        credential_guard=svc_row.credential_guard,
                         decrypted_password=svc_row.decrypted_password,
                     )
                 )

@@ -7,8 +7,28 @@ Focus areas:
 """
 
 from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta, timezone
 
-from taskhound.engine.online import _match_decrypted_password
+from taskhound.engine.online import _is_password_newer_than_last_run, _match_decrypted_password
+
+
+class TestPasswordNewerThanLastRun:
+    """Regression coverage for mixed naive/aware datetime comparisons."""
+
+    def test_aware_pwd_last_set_vs_naive_last_run(self):
+        pwd_last_set = datetime(2026, 12, 2, 12, 0, tzinfo=UTC)
+        last_run = datetime(2026, 12, 1, 12, 0)
+        assert _is_password_newer_than_last_run(pwd_last_set, last_run) is True
+
+    def test_naive_pwd_last_set_vs_aware_last_run(self):
+        pwd_last_set = datetime(2026, 12, 1, 12, 0)
+        last_run = datetime(2026, 12, 2, 12, 0, tzinfo=UTC)
+        assert _is_password_newer_than_last_run(pwd_last_set, last_run) is False
+
+    def test_different_aware_offsets_normalized_to_utc(self):
+        pwd_last_set = datetime(2026, 12, 1, 15, 0, tzinfo=timezone(timedelta(hours=2)))
+        last_run = datetime(2026, 12, 1, 12, 0, tzinfo=UTC)
+        assert _is_password_newer_than_last_run(pwd_last_set, last_run) is True
 
 
 # Mock credential class to simulate ScheduledTaskCredential

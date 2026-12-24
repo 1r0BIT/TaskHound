@@ -99,9 +99,10 @@ def test_disable_multiple():
     assert a.no_ldap is True and a.no_rpc is True
 
 
-def test_disable_rpc_implies_validate_off():
+def test_disable_rpc_implies_credguard_and_validate_off():
     a = _args(["--disable", "rpc"])
     assert a.no_rpc is True
+    assert a.credguard_detect is False
     assert a.validate_creds is False
     assert a.loot is True  # rpc disable must not touch looting
 
@@ -116,9 +117,25 @@ def test_opsec_preset_equivalence():
     a = _args(["--opsec"])
     assert a.no_ldap is True
     assert a.no_rpc is True
+    assert a.credguard_detect is False
     assert a.validate_creds is False
     assert a.loot is False
     assert a.threads == 1
+
+
+def test_config_disable_credguard_takes_effect_and_cli_enable_overrides():
+    parser = build_parser()
+    with patch("taskhound.config.os.path.isdir", return_value=True), \
+         patch("taskhound.config.os.path.exists", return_value=True):
+        a = parser.parse_args(["--offline", "/path"])
+        a.config_disable = ["credguard"]
+        validate_args(a)
+        assert a.credguard_detect is False
+
+        a = parser.parse_args(["--offline", "/path", "--enable", "credguard"])
+        a.config_disable = ["credguard"]
+        validate_args(a)
+        assert a.credguard_detect is True
 
 
 def test_config_disable_takes_effect_and_cli_enable_overrides():

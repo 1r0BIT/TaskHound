@@ -304,6 +304,18 @@ class TestValidateArgs:
 
     @patch("taskhound.config.os.path.isdir", return_value=True)
     @patch("taskhound.config.os.path.exists", return_value=True)
+    def test_opsec_disables_credguard_detect(self, mock_exists, mock_isdir):
+        """Test that --opsec disables credguard detection."""
+        parser = build_parser()
+        args = parser.parse_args([
+            "--offline", "/path",
+            "--opsec",
+        ])
+        validate_args(args)
+        assert args.credguard_detect is False
+
+    @patch("taskhound.config.os.path.isdir", return_value=True)
+    @patch("taskhound.config.os.path.exists", return_value=True)
     def test_opsec_without_validate_creds_passes(self, mock_exists, mock_isdir):
         """Test that --opsec without --validate-creds passes validation."""
         parser = build_parser()
@@ -352,19 +364,21 @@ class TestValidateArgs:
         assert args.no_ldap is True
         assert args.no_rpc is True
         assert args.loot is False
+        assert args.credguard_detect is False
         assert args.validate_creds is False
         assert args.threads == 1  # OPSEC forces sequential scanning
 
     @patch("taskhound.config.os.path.isdir", return_value=True)
     @patch("taskhound.config.os.path.exists", return_value=True)
-    def test_no_rpc_disables_validate(self, mock_exists, mock_isdir):
-        """Test that --disable rpc disables credential validation (requires RPC)."""
+    def test_no_rpc_disables_credguard_and_validate(self, mock_exists, mock_isdir):
+        """Test that --disable rpc disables credguard and validation (require RPC)."""
         parser = build_parser()
         args = parser.parse_args([
             "--offline", "/path",
             "--disable", "rpc",
         ])
         validate_args(args)
+        assert args.credguard_detect is False
         assert args.validate_creds is False
         # But loot should still be enabled
         assert args.loot is True

@@ -200,16 +200,22 @@ def calculate_severity(row: Any) -> SeverityScore:
     ┌─────────────────────────────────────────────────────────────────────────────┐
     │ Account Type │ Stored Creds │ Credential Status      │ Severity            │
     ├─────────────────────────────────────────────────────────────────────────────┤
-    │ TIER-0       │ Yes          │ Valid                  │ CRITICAL            │
+    │ TIER-0       │ Yes          │ Valid (no CG)          │ CRITICAL            │
     │ TIER-0       │ Yes          │ Outdated/Unconfirmed   │ HIGH                │
+    │ TIER-0       │ Yes          │ Credential Guard       │ HIGH                │
     │ TIER-0       │ No           │ -                      │ MEDIUM              │
-    │ PRIV         │ Yes          │ Valid                  │ HIGH                │
+    │ PRIV         │ Yes          │ Valid (no CG)          │ HIGH                │
     │ PRIV         │ Yes          │ Outdated/Unconfirmed   │ MEDIUM              │
+    │ PRIV         │ Yes          │ Credential Guard       │ MEDIUM              │
     │ PRIV         │ No           │ -                      │ LOW                 │
     │ TASK         │ Yes          │ Any                    │ LOW                 │
     │ TASK         │ No           │ -                      │ INFO                │
     │ FAILURE      │ -            │ -                      │ INFO                │
     └─────────────────────────────────────────────────────────────────────────────┘
+
+    Credential Guard prevents offline recovery of stored task passwords, but
+    the scheduled task remains hijackable/triggerable by an attacker with
+    sufficient privileges, so TIER-0 findings stay HIGH rather than CRITICAL.
     """
     factors = []
 
@@ -234,6 +240,7 @@ def calculate_severity(row: Any) -> SeverityScore:
     # Check credential status
     cred_valid = _get_row_value(row, "cred_password_valid", None)
     cred_status = str(_get_row_value(row, "cred_status", "")).lower()
+    cred_guard = _get_row_value(row, "credential_guard", None)
 
     # For services, use decrypted_password presence as proxy for credential validation
     if is_service and cred_valid is None:
@@ -252,6 +259,7 @@ def calculate_severity(row: Any) -> SeverityScore:
     is_valid = cred_valid is True and cred_status != "stale"
     is_stale = cred_status == "stale"
     is_outdated = cred_status == "invalid" or (cred_valid is False and not is_stale)
+    is_protected = cred_guard is True
 
     # Build factors list
     if task_type == "TIER-0":
@@ -278,11 +286,17 @@ def calculate_severity(row: Any) -> SeverityScore:
         factors.append("Password changed after last successful run (stale)")
     if is_outdated:
         factors.append("Password outdated/invalid")
+    if is_protected:
+        factors.append("Credential Guard enabled (stored password unavailable offline; task remains hijackable)")
 
-    # Apply severity matrix
+    # Apply severity matrix. Credential Guard protection downgrades findings
+    # because plaintext passwords cannot be recovered offline, but tasks are
+    # still hijackable by an attacker with task modification/trigger rights.
     if task_type == "TIER-0":
         if has_stored_creds:
-            if is_valid:
+            if is_protected:
+                level = "HIGH"
+            elif is_valid:
                 level = "CRITICAL"
             else:  # Outdated or unconfirmed
                 level = "HIGH"
@@ -291,7 +305,9 @@ def calculate_severity(row: Any) -> SeverityScore:
 
     elif task_type == "PRIV":
         if has_stored_creds:
-            if is_valid:
+            if is_protected:
+                level = "MEDIUM"
+            elif is_valid:
                 level = "HIGH"
             else:  # Outdated or unconfirmed
                 level = "MEDIUM"
@@ -1904,18 +1920,18 @@ def _generate_classification_reference() -> str:
                 <tbody>
                     <tr>
                         <td><span class="severity-pill severity-critical">CRITICAL</span></td>
-                        <td>Tier-0 account + Stored credentials + Valid password</td>
+                        <td>Tier-0 account + Stored credentials + Valid password (no Credential Guard)</td>
                         <td>Domain Admin or equivalent credentials confirmed valid. Immediate compromise risk.</td>
                     </tr>
                     <tr>
                         <td><span class="severity-pill severity-high">HIGH</span></td>
-                        <td>Tier-0 + Stored creds (outdated/protected)<br>—or— Privileged account + Valid password</td>
-                        <td>High-value credentials at risk. May enable privilege escalation or lateral movement.</td>
+                        <td>Tier-0 + Stored creds (outdated/unconfirmed or Credential Guard-protected)<br>—or— Privileged account + Valid password</td>
+                        <td>High-value task remains hijackable, but Credential Guard prevents plaintext password recovery offline. May still enable privilege escalation or lateral movement.</td>
                     </tr>
                     <tr>
                         <td><span class="severity-pill severity-medium">MEDIUM</span></td>
-                        <td>Tier-0 without stored creds<br>—or— Privileged account + Stored creds (not validated)</td>
-                        <td>Elevated account exposure. Potential attack path if credentials are obtained elsewhere.</td>
+                        <td>Tier-0 without stored creds<br>—or— Privileged account + Stored creds (not validated or Credential Guard-protected)</td>
+                        <td>Elevated account exposure. Potential attack path if credentials are obtained elsewhere; protected stored passwords are unavailable offline.</td>
                     </tr>
                     <tr>
                         <td><span class="severity-pill severity-low">LOW</span></td>
@@ -2032,6 +2048,7 @@ def _generate_finding_detail(row: Any, kind: str, finding_id: str) -> str:
     decrypted = _get_row_value(row, "decrypted_password", "") or ""
     is_gmsa = _get_row_value(row, "is_gmsa", False)
     is_disabled = _get_row_value(row, "is_disabled_account", False)
+    cred_guard = _get_row_value(row, "credential_guard", None)
 
     if decrypted and decrypted not in ("N/A", "", "-"):
         detail_html += f'<span class="detail-key">Password</span><span class="detail-value"><span class="password-inline">{html.escape(decrypted)}</span></span>'
@@ -2039,6 +2056,12 @@ def _generate_finding_detail(row: Any, kind: str, finding_id: str) -> str:
         detail_html += '<span class="detail-key">gMSA</span><span class="detail-value"><span class="tag-gmsa">[gMSA]</span></span>'
     if is_disabled:
         detail_html += '<span class="detail-key">Account</span><span class="detail-value"><span class="tag-disabled">[DISABLED]</span></span>'
+    if cred_guard is True:
+        detail_html += (
+            '<span class="detail-key">Credential Guard</span>'
+            '<span class="detail-value"><span style="color: var(--accent-light);">'
+            "Enabled — stored password unavailable offline; task remains hijackable</span></span>"
+        )
 
     detail_html += "</div></div>"
     return detail_html
@@ -2330,6 +2353,21 @@ def _generate_attack_path_summary(
             f" {'span' if len(multi_host_accounts) != 1 else 'spans'} multiple hosts,"
             " enabling lateral movement via credential reuse."
             " Extracting stored credentials from any single host grants access to the others."
+        )
+
+    # --- Credential Guard note ---
+    cred_guard_hosts = len({
+        str(_get_row_value(row, "host", ""))
+        for _s, row, _k in findings
+        if _get_row_value(row, "credential_guard", None) is True
+    })
+    if cred_guard_hosts:
+        paragraphs.append(
+            f"<strong>Note:</strong> Credential Guard was detected on {cred_guard_hosts}"
+            f" host{'s' if cred_guard_hosts != 1 else ''}. Stored Task Scheduler passwords on those"
+            " hosts are protected from offline DPAPI recovery, but the scheduled tasks remain"
+            " present and can still be hijacked or manipulated by an attacker with sufficient"
+            " privileges. LSA secrets may also be extractable."
         )
 
     para_html = "".join(f"<p>{p}</p>" for p in paragraphs)

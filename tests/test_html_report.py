@@ -16,6 +16,9 @@ import pytest
 from taskhound.output.html_report import (
     AuditStatistics,
     SeverityScore,
+    _generate_attack_path_summary,
+    _generate_classification_reference,
+    _generate_finding_detail,
     calculate_severity,
     calculate_statistics,
     generate_audit_summary,
@@ -130,6 +133,59 @@ class TestSeverityCalculation:
 
         assert severity.level == "HIGH"
         assert "Tier-0 privileged account" in severity.factors
+
+    def test_tier0_stored_creds_credential_guard_is_high(self):
+        """TIER-0 + stored creds + Credential Guard = HIGH, even when RPC validated it."""
+        task = {
+            "type": "TIER-0",
+            "runas": "DOMAIN\\Administrator",
+            "credentials_hint": "stored_credentials",
+            "cred_password_valid": True,
+            "credential_guard": True,
+        }
+        severity = calculate_severity(task)
+
+        assert severity.level == "HIGH"
+        assert any("Credential Guard enabled" in f for f in severity.factors)
+        assert any("hijackable" in f for f in severity.factors)
+
+    def test_priv_stored_creds_credential_guard_is_medium(self):
+        """PRIV + stored creds + Credential Guard = MEDIUM, even when RPC validated it."""
+        task = {
+            "type": "PRIV",
+            "runas": "DOMAIN\\ServiceAccount",
+            "credentials_hint": "stored_credentials",
+            "cred_password_valid": True,
+            "credential_guard": True,
+        }
+        severity = calculate_severity(task)
+
+        assert severity.level == "MEDIUM"
+        assert any("Credential Guard enabled" in f for f in severity.factors)
+
+    def test_credential_guard_matrix_and_detail_mention_task_hijack(self):
+        """HTML reference, attack summary, and finding detail explain residual task risk."""
+        reference = _generate_classification_reference()
+        assert "Credential Guard-protected" in reference
+        assert "hijackable" in reference
+
+        row = {
+            "host": "SRV25.DOMAIN.COM",
+            "path": "\\AdminTask",
+            "type": "TIER-0",
+            "runas": "DOMAIN\\Administrator",
+            "credentials_hint": "stored_credentials",
+            "credential_guard": True,
+        }
+        summary = _generate_attack_path_summary(
+            AuditStatistics(), [(SeverityScore(level="HIGH", score=0, factors=[]), row, "task")]
+        )
+        assert "Credential Guard was detected on 1 host" in summary
+        assert "hijacked" in summary
+
+        detail = _generate_finding_detail(row, "task", "finding-1")
+        assert "Credential Guard" in detail
+        assert "task remains hijackable" in detail
 
     def test_tier0_no_stored_creds_is_medium(self):
         """TIER-0 without stored creds = MEDIUM."""

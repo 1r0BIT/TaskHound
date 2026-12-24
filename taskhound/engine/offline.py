@@ -173,12 +173,21 @@ def _process_offline_dpapi_decryption(hostname: str, host_dir: str, dpapi_key: s
 
         info(f"{hostname}: Decrypting DPAPI files from offline collection...")
         decrypted_creds = decrypt_offline_dpapi_files(dpapi_loot_dir, dpapi_key)
+        decrypted_count = sum(1 for c in decrypted_creds if getattr(c, "password", None) is not None)
+        protected_count = sum(1 for c in decrypted_creds if getattr(c, "credential_guard", False) is True)
+
+        if decrypted_count:
+            good(f"{hostname}: Successfully decrypted {decrypted_count} Task Scheduler credentials!")
+        if protected_count:
+            warn(
+                f"{hostname}: {protected_count} Task Scheduler credential(s) are protected by Credential Guard "
+                "and cannot be decrypted offline"
+            )
 
         if decrypted_creds:
-            good(f"{hostname}: Successfully decrypted {len(decrypted_creds)} Task Scheduler credentials!")
             out_lines.append("")
             out_lines.append(f"{'=' * 80}")
-            out_lines.append(f"DECRYPTED CREDENTIALS FROM OFFLINE DPAPI FILES - {hostname}")
+            out_lines.append(f"CREDENTIALS FROM OFFLINE DPAPI FILES - {hostname}")
             out_lines.append(f"{'=' * 80}")
             out_lines.append("")
             out_lines.append("NOTE: Task GUIDs from credential TargetName field:")
@@ -191,13 +200,16 @@ def _process_offline_dpapi_decryption(hostname: str, host_dir: str, dpapi_key: s
                 out_lines.append(f"Task Name    : {cred.task_name or '(Unknown - see Task GUID)'}")
                 out_lines.append(f"Task GUID    : {cred.target}")
                 out_lines.append(f"Username     : {cred.username}")
-                out_lines.append(f"Password     : {cred.password}")
+                if getattr(cred, "credential_guard", False) is True:
+                    out_lines.append("Password     : [Credential Guard-protected - unavailable offline]")
+                else:
+                    out_lines.append(f"Password     : {cred.password}")
                 out_lines.append(f"Blob File    : {cred.blob_path}")
                 out_lines.append(f"{'-' * 80}")
 
             out_lines.append(f"{'=' * 80}")
             out_lines.append("")
-        else:
+        elif not protected_count:
             info(f"{hostname}: No credentials decrypted from offline files")
 
     except Exception as e:

@@ -166,10 +166,17 @@ def perform_dpapi_looting(
 
             info(f"{target}: Starting DPAPI credential looting...")
             decrypted_creds = loot_credentials(smb, dpapi_key)
+            decrypted_count = sum(1 for c in decrypted_creds if getattr(c, "password", None) is not None)
+            protected_count = sum(1 for c in decrypted_creds if getattr(c, "credential_guard", False) is True)
 
-            if decrypted_creds:
-                good(f"{target}: Successfully decrypted {len(decrypted_creds)} Task Scheduler credentials!")
-            else:
+            if decrypted_count:
+                good(f"{target}: Successfully decrypted {decrypted_count} Task Scheduler credentials!")
+            if protected_count:
+                warn(
+                    f"{target}: {protected_count} Task Scheduler credential(s) are protected by Credential Guard "
+                    "and cannot be decrypted offline"
+                )
+            if not decrypted_count and not protected_count:
                 info(f"{target}: No credentials decrypted (no matching masterkeys or no credential blobs found)")
 
         except Exception as e:
@@ -428,6 +435,7 @@ def perform_service_enumeration(
     target_ip: str | None = None,
     computer_sid: str | None = None,
     local_accounts: set | None = None,
+    credguard_status: bool | None = None,
     hv: Any | None = None,
     bh_connector: Any | None = None,
     no_ldap: bool = False,
@@ -458,6 +466,7 @@ def perform_service_enumeration(
         target_ip: Original target IP
         computer_sid: Computer SID
         local_accounts: Known local account names (lowercase) from SAMR
+        credguard_status: Credential Guard status for the host
         hv: HighValueLoader for privilege classification
         bh_connector: BloodHound connector for SID resolution
         no_ldap: Disable LDAP queries
@@ -508,6 +517,7 @@ def perform_service_enumeration(
             target_ip=target_ip,
             computer_sid=computer_sid,
         )
+        row.credential_guard = credguard_status
 
         account = row.start_name or ""
 

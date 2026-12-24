@@ -370,6 +370,8 @@ This edge represents a direct credential recovery opportunity:
 #### Remediation
 
 - Migrate to gMSA or InteractiveToken logon types where possible
+- Use Credential Guard to block offline recovery of stored Task Scheduler passwords,
+  but note the task remains hijackable/modifiable by an attacker with sufficient rights
 - Run TaskHound regularly to detect new tasks with stored credentials
 - See TH_ScheduledTask node remediation for full guidance
 
@@ -425,6 +427,8 @@ rather than a plaintext password. This hash is directly usable for pass-the-hash
   this does not prevent extraction -- it eliminates the chance the password works
   elsewhere
 - Restrict local admin access to hosts running privileged services
+- Enable Credential Guard to block offline recovery of stored task passwords
+  (it does not eliminate task hijack or service-account exposure)
 - See TH_WindowsService node remediation for full guidance
 
 #### OPSEC
