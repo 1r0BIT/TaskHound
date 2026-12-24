@@ -93,10 +93,6 @@ the recovered password enables lateral movement to HOST-B.
    at all. Removing unnecessary tasks eliminates the attack surface entirely,
    which is better than refreshing credentials on a task nobody remembers creating.
 
-5. **Use Credential Guard**: Credential Guard prevents DPAPI credential extraction
-   on the host. TaskHound detects Credential Guard via `--credguard` (enabled by
-   default) and reports it in the `passwordanalysis` property.
-
 #### OPSEC
 
 **Detection when enumerating tasks** (TaskHound's collection phase):
@@ -232,11 +228,7 @@ has privileges.
 5. **Restrict service configuration ACLs**: Use `sc sdshow <service>` to audit the
    service DACL. Remove unnecessary write permissions.
 
-6. **Enable Credential Guard**: Prevents LSA secret extraction (though TaskHound's
-   registry-based approach may still work in some configurations -- check the
-   `passwordanalysis` property for details).
-
-7. **Monitor service account usage**: Alert on interactive logon (Event ID 4624,
+6. **Monitor service account usage**: Alert on interactive logon (Event ID 4624,
    Type 10) for accounts that should only perform network logon (Type 3).
 
 #### OPSEC
@@ -378,7 +370,6 @@ This edge represents a direct credential recovery opportunity:
 #### Remediation
 
 - Migrate to gMSA or InteractiveToken logon types where possible
-- Enable Credential Guard to protect DPAPI secrets
 - Run TaskHound regularly to detect new tasks with stored credentials
 - See TH_ScheduledTask node remediation for full guidance
 
@@ -434,7 +425,6 @@ rather than a plaintext password. This hash is directly usable for pass-the-hash
   this does not prevent extraction -- it eliminates the chance the password works
   elsewhere
 - Restrict local admin access to hosts running privileged services
-- Enable Credential Guard
 - See TH_WindowsService node remediation for full guidance
 
 #### OPSEC

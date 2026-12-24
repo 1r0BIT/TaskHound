@@ -27,7 +27,6 @@ Every feature maps to specific network traffic. Here's what lights up and how to
 | LSARPC | SID-to-name resolution | `\pipe\lsarpc` | `--disable rpc` |
 | LDAP | SID resolution, tier-0 detection, gMSA check | 389 / 636 | `--disable ldap` |
 | Remote Registry | LSA secret extraction (boot key + SECURITY hive) | `\pipe\winreg` | `--loot files` |
-| Remote Registry | Credential Guard detection | `\pipe\winreg` | `--disable credguard` |
 | Task Scheduler RPC | Credential validation (last run info) | `\pipe\atsvc` | `--disable validate-creds` |
 | SMB file access | DPAPI credential blob collection | 445 (C$) | `--loot off` |
 
@@ -52,7 +51,7 @@ this works fine.
 The nuclear option for stealth. Equivalent to:
 
 ```
---disable ldap,rpc,credguard,validate-creds --loot off --threads 1
+--disable ldap,rpc,validate-creds --loot off --threads 1
 ```
 
 Forces sequential scanning (one host at a time) and limits SID resolution to BloodHound
@@ -79,28 +78,20 @@ For when `--opsec` is too restrictive but you still want to reduce noise:
 
 | Flag | What it disables | Impact |
 |------|-----------------|--------|
-| `--disable rpc` | LSARPC SID resolution, credential validation, CredGuard detection | Major noise reduction, lose name resolution and cred validation |
+| `--disable rpc` | LSARPC SID resolution, credential validation | Major noise reduction, lose name resolution and cred validation |
 | `--disable ldap` | LDAP SID resolution, tier-0 group checks, gMSA detection | Lose accurate classification unless BloodHound is available |
 | `--loot off` | DPAPI blob collection AND LSA extraction | No credential material at all |
 | `--loot files` | LSA secret extraction only (DPAPI collection still works) | Skip registry access, keep DPAPI blobs |
-| `--disable credguard` | Credential Guard detection via remote registry | One less registry query |
 | `--disable validate-creds` | Task Scheduler RPC credential validation | No last-run-time analysis |
 
-Note: `--disable rpc` implies `--disable credguard` and `--disable validate-creds` since both require RPC.
+Note: `--disable rpc` implies `--disable validate-creds` since credential validation requires RPC.
 
 ## Specific warnings
 
-### Credential Guard detection
-
-CredGuard detection starts the RemoteRegistry service and queries a specific registry key.
-Starting RemoteRegistry generates a System event log entry (Service Control Manager, Event
-ID 7036). Some EDR products flag this specifically because it's a known precursor to
-credential dumping. Use `--disable credguard` or `--disable rpc` to avoid it.
-
 ### LSA secret extraction
 
-Same concern as CredGuard detection but more so. LSA extraction reads the SECURITY and
-SYSTEM registry hives through Remote Registry. The upside over traditional secretsdump:
+LSA extraction starts RemoteRegistry and reads the SECURITY and SYSTEM registry hives.
+The upside over traditional secretsdump:
 no files written to ADMIN$, no hive saves to disk. The downside: it still starts
 RemoteRegistry and makes a distinctive pattern of registry reads that EDR can correlate.
 

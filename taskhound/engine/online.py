@@ -39,7 +39,6 @@ from ..smb.connection import (
     smb_login,
     smb_negotiate,
 )
-from ..smb.credguard import check_credential_guard
 from ..smb.task_rpc import CredentialStatus, TaskRunInfo
 from ..smb.tasks import crawl_tasks, smb_listdir
 from ..utils.credentials import find_password_for_user
@@ -93,14 +92,12 @@ def process_target(
     debug: bool = False,
     show_unsaved_creds: bool = False,
     backup_dir: str | None = None,
-    credguard_detect: bool = False,
     no_ldap: bool = False,
     no_rpc: bool = False,
     loot: bool = False,
     dpapi_key: str | None = None,
     bh_connector: Any | None = None,
     concise: bool = False,
-    opsec: bool = False,
     laps_cache: LAPSCache | None = None,
     validate_creds: bool = False,
     ldap_tier0: bool = False,
@@ -123,14 +120,12 @@ def process_target(
         debug: Enable debug output
         show_unsaved_creds: Show tasks without saved credentials
         backup_dir: Directory to backup raw XML files
-        credguard_detect: Detect Credential Guard (requires RPC)
         no_ldap: Disable LDAP SID resolution
-        no_rpc: Disable RPC operations (LSARPC SID lookup, CredGuard, cred validation)
+        no_rpc: Disable RPC operations (LSARPC SID lookup, cred validation)
         loot: Enable DPAPI credential looting
         dpapi_key: DPAPI key for decryption
         bh_connector: BloodHound connector
         concise: Use concise output format
-        opsec: Enable OPSEC mode (implies no_ldap + no_rpc)
         laps_cache: LAPS credential cache (if LAPS mode enabled)
         validate_creds: Query Task Scheduler RPC to validate stored credentials
         ldap_tier0: Check Tier-0 group membership via LDAP (when no BloodHound data)
@@ -162,17 +157,14 @@ def process_target(
 
     status(f"[Collecting] {target} ...")
 
-    # Log OPSEC status based on which flags are active
-    if opsec:
-        info(f"{target}: OPSEC mode enabled (ldap/rpc disabled)")
-    elif no_ldap and no_rpc:
+    # Log stealth status based on which flags are active
+    if no_ldap and no_rpc:
         info(f"{target}: Stealth mode (ldap/rpc disabled)")
     elif no_ldap:
         info(f"{target}: LDAP disabled (--no-ldap)")
     elif no_rpc:
         info(f"{target}: RPC disabled (--no-rpc)")
 
-    credguard_status = None
     server_fqdn = None  # Will store the resolved FQDN from SMB
     smb = None
     laps_used = False
@@ -329,22 +321,6 @@ def process_target(
                     log_debug(f"{target}: Could not retrieve computer SID")
         elif debug:
             log_debug(f"{target}: Skipping SID lookup (--no-rpc mode)")
-
-        # Credential Guard detection (EXPERIMENTAL, only if enabled)
-        # Skipped when RPC is disabled (remote registry requires RPC)
-        # Skipped unless --loot full: LSA extraction via regsecrets
-        # will start RemoteRegistry anyway, so doing it twice is wasteful and noisy
-        if credguard_detect and not no_rpc and not (loot and not no_lsa):
-            credguard_status = check_credential_guard(smb, target)
-            if credguard_status is True:
-                warn(f"{target}: Credential Guard detected - DPAPI credential extraction will fail")
-            elif credguard_status is False:
-                log_debug(f"{target}: Credential Guard not detected")
-            else:
-                # None = couldn't check (Remote Registry service disabled)
-                log_debug(f"{target}: Credential Guard status unknown (Remote Registry service likely disabled)")
-        elif credguard_detect and no_rpc:
-            log_debug(f"{target}: Skipping Credential Guard check (--no-rpc mode)")
 
         # Enumerate local accounts for dynamic bare-name resolution in OpenGraph
         # Non-fatal: silently returns {} if SAMR is blocked or fails
@@ -519,7 +495,6 @@ def process_target(
             aes_key=rpc_aes_key,
             kerberos=rpc_kerberos,
             dc_ip=dc_ip,
-            opsec=opsec,
             debug=debug,
         )
 
@@ -582,7 +557,6 @@ def process_target(
         ldap_password=ldap_password,
         ldap_hashes=ldap_hashes,
         no_ldap=no_ldap,
-        opsec=opsec,
         hv=hv,
         debug=debug,
     )
@@ -675,9 +649,9 @@ def process_target(
 
         # Resolve SID early if runas is a SID - store result for credential matching and output
         # This ensures we only resolve once per task, and the result is available for all uses
-        # Skipped in OPSEC mode to avoid SMB/LSARPC and LDAP queries
-        # Also skip well-known local SIDs (S-1-5-18 SYSTEM, S-1-5-19, S-1-5-20) - they'll be filtered anyway
-        if is_sid(runas) and not opsec:
+        # Backend queries are governed by no_rpc/no_ldap; also skip well-known local SIDs
+        # (S-1-5-18 SYSTEM, S-1-5-19, S-1-5-20) since they'll be filtered anyway
+        if is_sid(runas):
             # Skip SID resolution for well-known local SIDs that will be filtered out
             # This avoids unnecessary cache lookups for SYSTEM (S-1-5-18), etc.
             from ..resolver import looks_like_domain_user
@@ -717,7 +691,7 @@ def process_target(
                     gc_server=gc_server,
                 )
 
-        elif is_bare_name(runas) and not opsec and not no_ldap and not is_probably_local_bare_name(runas):
+        elif is_bare_name(runas) and not no_ldap and not is_probably_local_bare_name(runas):
             # Bare RunAs (no DOMAIN\ prefix, no UPN @): resolve it to a domain SID so the
             # SID-aware Tier-0 / high-value matchers can identify it. A name that resolves in
             # domain LDAP is provably a domain account (local accounts are not in LDAP), so this
@@ -741,8 +715,6 @@ def process_target(
         if decrypted_creds:
             row.decrypted_password = _match_decrypted_password(runas, decrypted_creds, row.resolved_runas)
 
-        # Add Credential Guard status to each row
-        row.credential_guard = credguard_status
         # Determine if the task stores credentials or runs with token/S4U (no saved credentials)
         logon_type = (meta.get("logon_type") or "").strip()
         no_saved_creds = (not logon_type) or logon_type.lower() in (
@@ -811,7 +783,6 @@ def process_target(
                     concise=concise,
                     cred_validation=row.to_dict() if row.cred_status else None,
                     resolved_runas=row.resolved_runas,
-                    credential_guard=credguard_status,
                     cache_manager=cache,
                 )
             )
@@ -848,7 +819,6 @@ def process_target(
                     concise=concise,
                     cred_validation=row.to_dict() if row.cred_status else None,
                     resolved_runas=row.resolved_runas,
-                    credential_guard=credguard_status,
                     cache_manager=cache,
                 )
             )
@@ -890,7 +860,6 @@ def process_target(
             target_ip=target,
             computer_sid=server_sid,
             local_accounts=local_accounts,
-            credguard_status=credguard_status,
             hv=hv,
             bh_connector=bh_connector,
             no_ldap=no_ldap,
@@ -960,7 +929,6 @@ def process_target(
                         reason=svc_row.reason,
                         password_analysis=svc_row.password_analysis,
                         resolved_runas=svc_row.resolved_runas,
-                        credential_guard=svc_row.credential_guard,
                         decrypted_password=svc_row.decrypted_password,
                     )
                 )

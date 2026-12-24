@@ -49,7 +49,6 @@ class TaskRow:
         days_interval: Days between runs (for daily triggers)
         reason: Classification reason (for TIER-0/PRIV tasks)
         credentials_hint: Credential storage hint (stored_credentials, no_saved_credentials)
-        credential_guard: Whether Credential Guard is detected on the host
         password_analysis: Password age analysis result
         cred_status: Credential validation status (valid, invalid, blocked, unknown)
         cred_password_valid: Whether stored password is valid (key for DPAPI feasibility)
@@ -93,7 +92,6 @@ class TaskRow:
 
     # Credential hints
     credentials_hint: str | None = None
-    credential_guard: bool | None = None
 
     # Credential validation (--validate-creds)
     cred_status: str | None = None

@@ -37,7 +37,6 @@ def tier0_task_stored_creds():
         "credentials_hint": "stored_credentials",
         "enabled": "true",
         "cred_password_valid": True,
-        "credential_guard": False,
     }
 
 
@@ -131,19 +130,6 @@ class TestSeverityCalculation:
 
         assert severity.level == "HIGH"
         assert "Tier-0 privileged account" in severity.factors
-
-    def test_tier0_stored_creds_credential_guard_is_high(self):
-        """TIER-0 + stored creds + Credential Guard = HIGH."""
-        task = {
-            "type": "TIER-0",
-            "runas": "DOMAIN\\Administrator",
-            "credentials_hint": "stored_credentials",
-            "credential_guard": True,
-        }
-        severity = calculate_severity(task)
-
-        assert severity.level == "HIGH"
-        assert "Credential Guard enabled" in severity.factors
 
     def test_tier0_no_stored_creds_is_medium(self):
         """TIER-0 without stored creds = MEDIUM."""

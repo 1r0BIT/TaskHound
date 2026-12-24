@@ -628,14 +628,12 @@ def main():
 
     validate_args(args)
 
-    # Adult check for noisy operations (CredGuard + LSA extraction)
-    has_noisy_ops = (args.credguard_detect or (args.loot and not args.no_lsa))
+    # Adult check for noisy operations (LSA extraction)
+    has_noisy_ops = args.loot and not args.no_lsa
     if has_noisy_ops and not args.no_confirm:
         noisy_items = []
         if args.loot and not args.no_lsa:
             noisy_items.append("  [dim]•[/] [bold]LSA secret extraction[/] via Remote Registry ([cyan]\\pipe\\winreg[/]) — reads SECURITY hive keys")
-        if args.credguard_detect:
-            noisy_items.append("  [dim]•[/] Credential Guard detection via Remote Registry ([cyan]\\pipe\\winreg[/])")
         noisy_items.append("  [dim]•[/] Starting/stopping the [cyan]RemoteRegistry[/] service on targets")
 
         noisy_list = "\n".join(noisy_items)
@@ -648,7 +646,6 @@ This scan involves:
 
 [dim]To reduce noise:[/]
   [green]--loot files[/]   Collect DPAPI blobs but skip LSA extraction (most noisy)
-  [green]--disable credguard[/]  Skip Credential Guard detection
   [green]--loot off[/]      Skip all credential extraction
   [green]--opsec[/]         Disable all noisy operations at once
 
@@ -659,7 +656,7 @@ This scan involves:
         console.print()
         try:
             if not Confirm.ask("[yellow]Are you an adult?[/]", default=False):
-                console.print("[blue][*][/] Aborted. Re-run with --disable credguard or --opsec for stealth mode.")
+                console.print("[blue][*][/] Aborted. Re-run with --loot off or --opsec for stealth mode.")
                 sys.exit(0)
             console.print()  # Blank line after confirmation
         except (KeyboardInterrupt, EOFError):
@@ -1025,14 +1022,12 @@ This scan involves:
             "debug": args.debug,
             "show_unsaved_creds": args.unsaved_creds,
             "backup_dir": online_backup_dir,
-            "credguard_detect": args.credguard_detect,
             "no_ldap": args.no_ldap,
             "no_rpc": args.no_rpc,
             "loot": args.loot,
             "dpapi_key": args.dpapi_key,
             "bh_connector": bh_connector,
             "concise": not args.verbose,
-            "opsec": args.opsec,
             "laps_cache": laps_cache,
             "validate_creds": args.validate_creds,
             "ldap_tier0": args.ldap_tier0,

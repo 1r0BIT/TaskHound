@@ -99,9 +99,10 @@ def test_disable_multiple():
     assert a.no_ldap is True and a.no_rpc is True
 
 
-def test_disable_rpc_implies_credguard_and_validate_off():
+def test_disable_rpc_implies_validate_off():
     a = _args(["--disable", "rpc"])
-    assert a.credguard_detect is False and a.validate_creds is False
+    assert a.no_rpc is True
+    assert a.validate_creds is False
     assert a.loot is True  # rpc disable must not touch looting
 
 
@@ -115,7 +116,6 @@ def test_opsec_preset_equivalence():
     a = _args(["--opsec"])
     assert a.no_ldap is True
     assert a.no_rpc is True
-    assert a.credguard_detect is False
     assert a.validate_creds is False
     assert a.loot is False
     assert a.threads == 1
@@ -127,17 +127,17 @@ def test_config_disable_takes_effect_and_cli_enable_overrides():
 
     with patch("taskhound.config.os.path.isdir", return_value=True), \
          patch("taskhound.config.os.path.exists", return_value=True):
-        # config disables credguard -> it must actually take effect
+        # config disables validate-creds -> it must actually take effect
         a = parser.parse_args(["--offline", "/path"])
-        a.config_disable = ["credguard"]
+        a.config_disable = ["validate-creds"]
         validate_args(a)
-        assert a.credguard_detect is False
+        assert a.validate_creds is False
 
-        # ...and --enable credguard from the CLI must override the config-file disable
-        a = parser.parse_args(["--offline", "/path", "--enable", "credguard"])
-        a.config_disable = ["credguard"]
+        # ...and --enable validate-creds from the CLI must override the config-file disable
+        a = parser.parse_args(["--offline", "/path", "--enable", "validate-creds"])
+        a.config_disable = ["validate-creds"]
         validate_args(a)
-        assert a.credguard_detect is True
+        assert a.validate_creds is True
 
 
 def test_unknown_subsystem_token_exits():

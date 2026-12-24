@@ -202,11 +202,9 @@ def calculate_severity(row: Any) -> SeverityScore:
     ├─────────────────────────────────────────────────────────────────────────────┤
     │ TIER-0       │ Yes          │ Valid                  │ CRITICAL            │
     │ TIER-0       │ Yes          │ Outdated/Unconfirmed   │ HIGH                │
-    │ TIER-0       │ Yes          │ Credential Guard       │ HIGH                │
     │ TIER-0       │ No           │ -                      │ MEDIUM              │
     │ PRIV         │ Yes          │ Valid                  │ HIGH                │
     │ PRIV         │ Yes          │ Outdated/Unconfirmed   │ MEDIUM              │
-    │ PRIV         │ Yes          │ Credential Guard       │ MEDIUM              │
     │ PRIV         │ No           │ -                      │ LOW                 │
     │ TASK         │ Yes          │ Any                    │ LOW                 │
     │ TASK         │ No           │ -                      │ INFO                │
@@ -236,7 +234,6 @@ def calculate_severity(row: Any) -> SeverityScore:
     # Check credential status
     cred_valid = _get_row_value(row, "cred_password_valid", None)
     cred_status = str(_get_row_value(row, "cred_status", "")).lower()
-    cred_guard = _get_row_value(row, "credential_guard", None)
 
     # For services, use decrypted_password presence as proxy for credential validation
     if is_service and cred_valid is None:
@@ -255,7 +252,6 @@ def calculate_severity(row: Any) -> SeverityScore:
     is_valid = cred_valid is True and cred_status != "stale"
     is_stale = cred_status == "stale"
     is_outdated = cred_status == "invalid" or (cred_valid is False and not is_stale)
-    is_protected = cred_guard is True
 
     # Build factors list
     if task_type == "TIER-0":
@@ -282,16 +278,12 @@ def calculate_severity(row: Any) -> SeverityScore:
         factors.append("Password changed after last successful run (stale)")
     if is_outdated:
         factors.append("Password outdated/invalid")
-    if is_protected:
-        factors.append("Credential Guard enabled")
 
     # Apply severity matrix
     if task_type == "TIER-0":
         if has_stored_creds:
             if is_valid:
                 level = "CRITICAL"
-            elif is_protected:
-                level = "HIGH"
             else:  # Outdated or unconfirmed
                 level = "HIGH"
         else:
@@ -301,8 +293,6 @@ def calculate_severity(row: Any) -> SeverityScore:
         if has_stored_creds:
             if is_valid:
                 level = "HIGH"
-            elif is_protected:
-                level = "MEDIUM"
             else:  # Outdated or unconfirmed
                 level = "MEDIUM"
         else:
@@ -2042,7 +2032,6 @@ def _generate_finding_detail(row: Any, kind: str, finding_id: str) -> str:
     decrypted = _get_row_value(row, "decrypted_password", "") or ""
     is_gmsa = _get_row_value(row, "is_gmsa", False)
     is_disabled = _get_row_value(row, "is_disabled_account", False)
-    cred_guard = _get_row_value(row, "credential_guard", None)
 
     if decrypted and decrypted not in ("N/A", "", "-"):
         detail_html += f'<span class="detail-key">Password</span><span class="detail-value"><span class="password-inline">{html.escape(decrypted)}</span></span>'
@@ -2050,8 +2039,6 @@ def _generate_finding_detail(row: Any, kind: str, finding_id: str) -> str:
         detail_html += '<span class="detail-key">gMSA</span><span class="detail-value"><span class="tag-gmsa">[gMSA]</span></span>'
     if is_disabled:
         detail_html += '<span class="detail-key">Account</span><span class="detail-value"><span class="tag-disabled">[DISABLED]</span></span>'
-    if cred_guard is True:
-        detail_html += '<span class="detail-key">Credential Guard</span><span class="detail-value"><span style="color: var(--accent-light);">Enabled</span></span>'
 
     detail_html += "</div></div>"
     return detail_html
@@ -2345,20 +2332,6 @@ def _generate_attack_path_summary(
             " Extracting stored credentials from any single host grants access to the others."
         )
 
-    # --- Credential Guard note ---
-    cred_guard_hosts = len({
-        str(_get_row_value(row, "host", ""))
-        for _s, row, _k in findings
-        if _get_row_value(row, "credential_guard", None) is True
-    })
-    if cred_guard_hosts:
-        paragraphs.append(
-            f"<strong>Note:</strong> Credential Guard was detected on {cred_guard_hosts}"
-            f" host{'s' if cred_guard_hosts != 1 else ''}, providing protection against"
-            " DPAPI-based credential extraction for scheduled tasks."
-            " LSA secrets (service credentials) may still be extractable."
-        )
-
     para_html = "".join(f"<p>{p}</p>" for p in paragraphs)
 
     return f"""
@@ -2387,7 +2360,6 @@ def _generate_credential_summary(
         host = str(_get_row_value(row, "host", "Unknown"))
         name = _get_finding_display_name(row, kind)
         task_type = str(_get_row_value(row, "type", "")).upper()
-        cred_guard = _get_row_value(row, "credential_guard", None)
         source = "Task" if kind == "task" else "Service"
 
         cred_rows.append({
@@ -2397,7 +2369,6 @@ def _generate_credential_summary(
             "host": host,
             "name": name,
             "classification": task_type,
-            "cred_guard": "Yes" if cred_guard is True else "No" if cred_guard is False else "-",
             "severity_rank": str(severity_order.get(severity.level, 0)),
             "class_rank": str({"TIER-0": 3, "PRIV": 2}.get(task_type, 1)),
         })

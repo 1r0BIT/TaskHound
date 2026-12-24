@@ -40,6 +40,7 @@ def preflight_credential_check(
         return  # local auth — no domain lockout risk
 
     info("Pre-flight credential check...")
+    smb_target: str | None = None
 
     # --- 1. Main auth: test SMB against the DC ---
     # For Kerberos the SMB service ticket is cifs/<remoteName>; an IP produces a
@@ -134,6 +135,8 @@ def preflight_credential_check(
     ldap_target = dc_ip
     if not ldap_target:
         warn("Pre-flight: no --dc for LDAP credential test — skipping")
+        return
+    if not eff_ldap_domain:
         return
 
     try:

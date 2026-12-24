@@ -54,7 +54,6 @@ def perform_credential_validation(
     aes_key: str | None,
     kerberos: bool,
     dc_ip: str | None,
-    opsec: bool,
     debug: bool = False,
 ) -> dict[str, Any]:
     """
@@ -70,7 +69,6 @@ def perform_credential_validation(
         aes_key: Kerberos AES key
         kerberos: Use Kerberos authentication
         dc_ip: Domain controller IP
-        opsec: OPSEC mode (skips validation)
         debug: Enable debug output
 
     Returns:
@@ -80,10 +78,6 @@ def perform_credential_validation(
 
     if not password_task_paths:
         info(f"{target}: No password-authenticated tasks found - skipping credential validation")
-        return {}
-
-    if opsec:
-        info(f"{target}: Skipping credential validation (OPSEC mode)")
         return {}
 
     # Skip if using ccache-only Kerberos
@@ -254,7 +248,6 @@ def prefetch_pwd_last_set(
     ldap_password: str | None,
     ldap_hashes: str | None,
     no_ldap: bool,
-    opsec: bool,
     hv: Any,
     debug: bool = False,
 ) -> dict[str, Any]:
@@ -276,7 +269,6 @@ def prefetch_pwd_last_set(
         ldap_password: Override password for LDAP
         ldap_hashes: Override hashes for LDAP
         no_ldap: Disable LDAP queries
-        opsec: OPSEC mode
         hv: HighValueLoader instance
         debug: Enable debug output
 
@@ -288,7 +280,7 @@ def prefetch_pwd_last_set(
 
     pwd_cache: dict[str, Any] = {}
 
-    if no_ldap or opsec or (hv and hv.loaded):
+    if no_ldap or (hv and hv.loaded):
         return pwd_cache
 
     # Collect unique runas users from all tasks with stored credentials
@@ -436,7 +428,6 @@ def perform_service_enumeration(
     target_ip: str | None = None,
     computer_sid: str | None = None,
     local_accounts: set | None = None,
-    credguard_status: bool | None = None,
     hv: Any | None = None,
     bh_connector: Any | None = None,
     no_ldap: bool = False,
@@ -467,7 +458,6 @@ def perform_service_enumeration(
         target_ip: Original target IP
         computer_sid: Computer SID
         local_accounts: Known local account names (lowercase) from SAMR
-        credguard_status: Credential Guard status for the host
         hv: HighValueLoader for privilege classification
         bh_connector: BloodHound connector for SID resolution
         no_ldap: Disable LDAP queries
@@ -518,7 +508,6 @@ def perform_service_enumeration(
             target_ip=target_ip,
             computer_sid=computer_sid,
         )
-        row.credential_guard = credguard_status
 
         account = row.start_name or ""
 

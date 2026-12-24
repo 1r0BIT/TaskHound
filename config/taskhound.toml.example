@@ -38,10 +38,10 @@
 
 [opsec]
 # OPSEC (Operational Security) settings.
-# enabled = false           # Full OPSEC preset (== --opsec): disables ldap,rpc,credguard,validate-creds,
+# enabled = false           # Full OPSEC preset (== --opsec): disables ldap,rpc,validate-creds,
 #                           # forces --loot off and sequential scanning (threads = 1).
 # disable = ["ldap", "rpc"] # Disable subsystems by default (same tokens as --disable). Tokens:
-#                           # ldap, rpc, credguard, validate-creds, backup, confirm, preflight, cache, summary
+#                           # ldap, rpc, validate-creds, backup, confirm, preflight, cache, summary
 # enable  = ["ldap"]        # Re-enable subsystems (overrides `disable` above and the --opsec preset).
 #
 # Protocol Impact:
@@ -49,7 +49,6 @@
 #   - LDAP (port 389/636): SID resolution, tier-0 detection, pwdLastSet queries
 #   - Global Catalog (port 3268/3269): Cross-domain SID resolution
 #   - LSARPC (SMB named pipe): Fallback SID resolution via target's LSA
-#   - Remote Registry (SMB named pipe): Credential Guard detection
 #   - Task Scheduler RPC (SMB named pipe): Credential validation
 #
 # SID Resolution Chain:

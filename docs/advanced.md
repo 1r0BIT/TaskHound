@@ -28,7 +28,7 @@ For extra stealth (or if your SOC is jumpy), add jitter. This only applies in se
 --threads 1 --jitter 5
 ```
 
-Or just use `--opsec` which bundles all the quiet options together: `--disable ldap,rpc,credguard,validate-creds --loot off --threads 1`. Combine with `--jitter` if you're feeling particularly paranoid.
+Or just use `--opsec` which bundles all the quiet options together: `--disable ldap,rpc,validate-creds --loot off --threads 1`. Combine with `--jitter` if you're feeling particularly paranoid.
 
 ## Auto-Target Discovery
 
