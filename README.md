@@ -18,7 +18,7 @@
   </a>
   <br>
   <a href="https://deepwiki.com/1r0BIT/TaskHound">
-    <img src="https://deepwiki.com/badge.svg" alt="Ask DeepWiki">
+    <img src="https://img.shields.io/badge/Ask-DeepWiki-blue?style=flat-square" alt="Ask DeepWiki">
   </a>
   <a href="https://twitter.com/0xr0BIT">
     <img src="https://img.shields.io/badge/Twitter-@0xr0BIT-1DA1F2?style=flat-square&logo=twitter&logoColor=white" alt="Twitter">
