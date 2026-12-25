@@ -23,6 +23,10 @@ def resolve_sid_via_smb(sid: str, smb_connection) -> str | None:
     if not smb_connection:
         return None
 
+    dce = None
+    connected = False
+    policy_handle = None
+
     try:
         from impacket.dcerpc.v5 import lsad, lsat, transport
         from impacket.dcerpc.v5.dtypes import MAXIMUM_ALLOWED
@@ -40,16 +44,17 @@ def resolve_sid_via_smb(sid: str, smb_connection) -> str | None:
         )
         dce = rpctransport.get_dce_rpc()
         dce.connect()
+        connected = True
         dce.bind(lsat.MSRPC_UUID_LSAT)
 
         # Open policy using lsad module (hLsarOpenPolicy2 is in lsad, not lsat)
         # We need POLICY_LOOKUP_NAMES to resolve SIDs
         resp = lsad.hLsarOpenPolicy2(dce, MAXIMUM_ALLOWED | lsat.POLICY_LOOKUP_NAMES)
-        policyHandle = resp["PolicyHandle"]
+        policy_handle = resp["PolicyHandle"]
 
         # Lookup SID
         try:
-            resp = lsat.hLsarLookupSids(dce, policyHandle, [sid], lsat.LSAP_LOOKUP_LEVEL.LsapLookupWksta)
+            resp = lsat.hLsarLookupSids(dce, policy_handle, [sid], lsat.LSAP_LOOKUP_LEVEL.LsapLookupWksta)
             names = resp["TranslatedNames"]["Names"]
             domains = resp["ReferencedDomains"]["Domains"]
 
@@ -69,16 +74,21 @@ def resolve_sid_via_smb(sid: str, smb_connection) -> str | None:
 
         except DCERPCException as e:
             debug(f"LSARPC lookup failed for {sid}: {e}")
-        finally:
-            try:
-                lsad.hLsarClose(dce, policyHandle)
-            except Exception:
-                pass
-
-        dce.disconnect()
 
     except Exception as e:
         debug(f"SMB SID resolution failed: {e}")
+
+    finally:
+        if policy_handle is not None:
+            try:
+                lsad.hLsarClose(dce, policy_handle)
+            except Exception:
+                pass
+        if connected and dce is not None:
+            try:
+                dce.disconnect()
+            except Exception:
+                pass
 
     return None
 
@@ -116,6 +126,10 @@ def resolve_sid_via_dc_lsarpc(
     """
     if not dc_ip or not username:
         return None
+
+    dce = None
+    connected = False
+    policy_handle = None
 
     try:
         from impacket.dcerpc.v5 import lsad, lsat, transport
@@ -155,12 +169,13 @@ def resolve_sid_via_dc_lsarpc(
             aesKey=aes_key or "",
         )
 
-        if kerberos:
+        if kerberos or aes_key:
             rpc_transport.set_kerberos(True, kdcHost=dc_ip)
 
         # Connect and bind
         dce = rpc_transport.get_dce_rpc()
         dce.connect()
+        connected = True
         dce.bind(lsat.MSRPC_UUID_LSAT)
 
         # Open policy handle
@@ -185,14 +200,6 @@ def resolve_sid_via_dc_lsarpc(
 
                 full_name = f"{domain_name}\\{name}" if domain_name else name
                 info(f"Resolved SID {sid} to {full_name} via DC LSARPC ({dc_ip})")
-
-                # Clean up
-                try:
-                    lsad.hLsarClose(dce, policy_handle)
-                except Exception:
-                    pass
-                dce.disconnect()
-
                 return full_name
 
         except DCERPCException as e:
@@ -203,14 +210,19 @@ def resolve_sid_via_dc_lsarpc(
             else:
                 debug(f"DC LSARPC lookup failed for {sid}: {e}")
 
-        # Clean up
-        try:
-            lsad.hLsarClose(dce, policy_handle)
-        except Exception:
-            pass
-        dce.disconnect()
-
     except Exception as e:
         debug(f"DC LSARPC resolution failed for {sid}: {e}")
+
+    finally:
+        if policy_handle is not None:
+            try:
+                lsad.hLsarClose(dce, policy_handle)
+            except Exception:
+                pass
+        if connected and dce is not None:
+            try:
+                dce.disconnect()
+            except Exception:
+                pass
 
     return None

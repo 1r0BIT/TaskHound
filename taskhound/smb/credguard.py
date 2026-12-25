@@ -112,16 +112,21 @@ class RemoteRegistryOps:
 
     def _restore(self):
         """Restore RemoteRegistry service to original state"""
-        try:
-            if self._should_stop and self._service_handle:
+        # Stop and disable are independent: a stop failure (e.g. service
+        # already stopped or RPC error) must not leave the service enabled.
+        if self._should_stop and self._service_handle:
+            try:
                 log_debug(f"{self._host}: CredGuard - stopping RemoteRegistry service")
                 scmr.hRControlService(self._scmr, self._service_handle, scmr.SERVICE_CONTROL_STOP)
+            except Exception as e:
+                log_debug(f"{self._host}: CredGuard - error stopping service: {e}")
 
-            if self._disabled and self._service_handle:
+        if self._disabled and self._service_handle:
+            try:
                 log_debug(f"{self._host}: CredGuard - disabling RemoteRegistry service")
                 scmr.hRChangeServiceConfigW(self._scmr, self._service_handle, dwStartType=0x4)  # SERVICE_DISABLED
-        except Exception as e:
-            log_debug(f"{self._host}: CredGuard - error restoring service state: {e}")
+            except Exception as e:
+                log_debug(f"{self._host}: CredGuard - error disabling service: {e}")
 
     def enable_registry(self):
         """Enable remote registry access (start service if needed)"""
@@ -255,11 +260,14 @@ def check_credential_guard_with_remote_ops(remote_ops) -> bool | None:
     and stop RemoteRegistry a second time just to determine host CG status.
     """
     try:
+        probed_ok = False
         values = []
         for value_name in _CREDENTIAL_GUARD_VALUE_NAMES:
             try:
                 answer = remote_ops.retrieveSubKey(r"SYSTEM\CurrentControlSet\Control\Lsa", value_name)
                 value = answer[1] if isinstance(answer, tuple) else answer
+                if value is not None:
+                    probed_ok = True
             except Exception:
                 value = None
             values.append(value)
@@ -269,8 +277,13 @@ def check_credential_guard_with_remote_ops(remote_ops) -> bool | None:
         try:
             answer = remote_ops.retrieveSubKey(_DEVICEGUARD_SCENARIO_KEY, "Enabled")
             scenario_enabled = answer[1] if isinstance(answer, tuple) else answer
+            if scenario_enabled is not None:
+                probed_ok = True
         except Exception:
             scenario_enabled = None
-        return _is_enabled_value(scenario_enabled)
+        if _is_enabled_value(scenario_enabled):
+            return True
+        # Every probe failed (access denied / broken pipe): unknown, not "off".
+        return False if probed_ok else None
     except Exception:
         return None

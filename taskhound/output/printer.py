@@ -98,6 +98,48 @@ def print_task_table(
     console.print(table)
 
 
+_TRIGGER_INTERVAL_UNITS = {
+    "M": ("minutes", "min"),
+    "H": ("hours", "h"),
+    "S": ("seconds", "s"),
+}
+
+
+def _parse_trigger_interval(interval: str) -> tuple[str, str, str] | None:
+    """Parse an ISO 8601 'PT<n>M/H/S' interval into (value, long_unit, short_unit)."""
+    if not interval.startswith("PT"):
+        return None
+    clean = interval[2:]
+    for suffix, (long_unit, short_unit) in _TRIGGER_INTERVAL_UNITS.items():
+        if clean.endswith(suffix):
+            return clean[:-1], long_unit, short_unit
+    return None
+
+
+def _format_trigger_start(start_boundary: str) -> str:
+    """Format a trigger start boundary for display (raw value when unparseable)."""
+    dt = parse_iso_date(start_boundary)
+    if dt:
+        return dt.strftime("%Y-%m-%d %H:%M")
+    return start_boundary
+
+
+def _format_trigger_days(days_interval: str) -> str:
+    """Format a trigger DaysInterval value for display."""
+    return "daily" if days_interval == "1" else f"every {days_interval} days"
+
+
+def format_return_code(code: str) -> str:
+    """Format a Task Scheduler return code with its description when parseable."""
+    from ..smb.task_rpc import get_return_code_description
+
+    try:
+        code_int = int(code, 16) if code.startswith("0x") else int(code)
+        return f"{code} ({get_return_code_description(code_int)})"
+    except (ValueError, TypeError):
+        return code
+
+
 def format_trigger_info(meta: dict[str, str | None]) -> str | None:
     """Format trigger information for display"""
     trigger_type = meta.get("trigger_type")
@@ -115,27 +157,11 @@ def format_trigger_info(meta: dict[str, str | None]) -> str | None:
 
         details = []
         if start_boundary:
-            # Parse the start boundary for better display
-            dt = parse_iso_date(start_boundary)
-            if dt:
-                details.append(f"starts {dt.strftime('%Y-%m-%d %H:%M')}")
-            else:
-                details.append(f"starts {start_boundary}")
+            details.append(f"starts {_format_trigger_start(start_boundary)}")
 
         if interval:
-            # Parse ISO 8601 duration format (PT5M = 5 minutes)
-            interval_display = interval
-            if interval.startswith("PT"):
-                interval_clean = interval[2:]  # Remove 'PT' prefix
-                if interval_clean.endswith("M"):
-                    minutes = interval_clean[:-1]
-                    interval_display = f"{minutes} minutes"
-                elif interval_clean.endswith("H"):
-                    hours = interval_clean[:-1]
-                    interval_display = f"{hours} hours"
-                elif interval_clean.endswith("S"):
-                    seconds = interval_clean[:-1]
-                    interval_display = f"{seconds} seconds"
+            parsed = _parse_trigger_interval(interval)
+            interval_display = f"{parsed[0]} {parsed[1]}" if parsed else interval
             details.append(f"every {interval_display}")
 
         if duration:
@@ -152,10 +178,7 @@ def format_trigger_info(meta: dict[str, str | None]) -> str | None:
             details.append(f"for {duration_display}")
 
         if days_interval:
-            if days_interval == "1":
-                details.append("daily")
-            else:
-                details.append(f"every {days_interval} days")
+            details.append(_format_trigger_days(days_interval))
 
         if details:
             trigger_parts.append(f"({', '.join(details)})")
@@ -163,11 +186,7 @@ def format_trigger_info(meta: dict[str, str | None]) -> str | None:
     elif trigger_type == "Time":
         start_boundary = meta.get("start_boundary")
         if start_boundary:
-            dt = parse_iso_date(start_boundary)
-            if dt:
-                trigger_parts.append(f"at {dt.strftime('%Y-%m-%d %H:%M')}")
-            else:
-                trigger_parts.append(f"at {start_boundary}")
+            trigger_parts.append(f"at {_format_trigger_start(start_boundary)}")
 
     return " ".join(trigger_parts) if len(trigger_parts) > 1 else trigger_type
 
@@ -442,6 +461,7 @@ def format_block(
     password: str | None = None,
     hashes: str | None = None,
     kerberos: bool = False,
+    aes_key: str | None = None,
     enabled: str | None = None,
     ldap_domain: str | None = None,
     ldap_user: str | None = None,
@@ -452,6 +472,7 @@ def format_block(
     concise: bool = False,
     cred_validation: dict[str, Any] | None = None,
     resolved_runas: str | None = None,
+    runas_display: str | None = None,
     credential_guard: bool | None = None,
     cache_manager=None,
 ) -> list[str]:
@@ -474,8 +495,12 @@ def format_block(
     else:
         header = "[TASK]"
 
-    # Use pre-resolved username if available, otherwise resolve now
-    if resolved_runas:
+    # Use the caller's already-resolved display (including failure text) so a
+    # SID is never resolved twice; otherwise use resolved_runas or resolve now.
+    if runas_display is not None:
+        display_runas = runas_display
+        resolved_username = resolved_runas
+    elif resolved_runas:
         # Already resolved - format display string
         from ..resolver import is_sid
         display_runas = f"{resolved_runas} ({runas})" if is_sid(runas) else runas
@@ -494,6 +519,7 @@ def format_block(
             password=password,
             hashes=hashes,
             kerberos=kerberos,
+            aes_key=aes_key,
             ldap_domain=ldap_domain,
             ldap_user=ldap_user,
             ldap_password=ldap_password,
@@ -565,13 +591,7 @@ def format_block(
             rows.append(("Last Run", cred_last_run))
 
         if cred_code:
-            from ..smb.task_rpc import get_return_code_description
-            try:
-                code_int = int(cred_code, 16) if cred_code.startswith("0x") else int(cred_code)
-                code_desc = get_return_code_description(code_int)
-                rows.append(("Return Code", f"{cred_code} ({code_desc})"))
-            except (ValueError, TypeError):
-                rows.append(("Return Code", cred_code))
+            rows.append(("Return Code", format_return_code(cred_code)))
 
         if cred_detail and (not cred_hijackable or cred_status == "stale"):
             rows.append(("Cred Detail", cred_detail))
@@ -671,7 +691,6 @@ def format_service_block(
     reason: str | None = None,
     password_analysis: str | None = None,
     decrypted_password: str | None = None,
-    resolved_runas: str | None = None,
     credential_guard: bool | None = None,
 ) -> list[str]:
     """
@@ -687,8 +706,6 @@ def format_service_block(
         rows.append(("Display Name", display_name))
     if start_name:
         account_display = start_name
-        if resolved_runas and resolved_runas != start_name:
-            account_display = f"{resolved_runas} (SID: {start_name})"
         if is_gmsa:
             account_display += " \\[gMSA]"
         rows.append(("Run As", account_display))

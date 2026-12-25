@@ -567,3 +567,70 @@ class TestLAPSFailure:
             )
             assert failure.failure_type == ft
 
+
+class TestLAPSCacheRegressionFixes:
+    """Regression tests for stats drift, TTL rounding and partial cache refresh."""
+
+    @patch('taskhound.laps.models.get_cache')
+    def test_add_overwrite_does_not_double_count(self, mock_get_cache):
+        mock_get_cache.return_value = None
+        cache = LAPSCache()
+
+        cache.add(LAPSCredential("p1", "Admin", "legacy", "WS01$"), persist=False)
+        cache.add(LAPSCredential("p2", "Admin", "legacy", "WS01$"), persist=False)
+        assert len(cache) == 1
+        assert cache.legacy_count == 1
+        assert cache.mslaps_count == 0
+
+        # Overwriting with a different LAPS type moves the counter.
+        cache.add(LAPSCredential("p3", "Admin", "mslaps", "WS01$"), persist=False)
+        assert len(cache) == 1
+        assert cache.legacy_count == 0
+        assert cache.mslaps_count == 1
+
+    @patch('taskhound.laps.models.get_cache')
+    def test_persist_sub_hour_expiration_does_not_truncate_to_zero(self, mock_get_cache):
+        mock_cache = MagicMock()
+        mock_cache.persistent_enabled = True
+        mock_get_cache.return_value = mock_cache
+
+        cache = LAPSCache()
+        cred = LAPSCredential(
+            password="P@ss",
+            username="admin",
+            laps_type="mslaps",
+            computer_name="WS01$",
+            expiration=datetime.now(UTC) + timedelta(minutes=20),
+        )
+        cache._persist_credential("WS01", cred)
+
+        assert mock_cache.set.call_args.kwargs["ttl_hours"] == 1
+
+    @patch('taskhound.laps.models.get_cache')
+    def test_load_from_persistent_cache_partial_returns_none(self, mock_get_cache):
+        now = datetime.now(UTC)
+        mock_cache = MagicMock()
+        mock_cache.persistent_enabled = True
+        mock_cache.get_all.return_value = {
+            "CORP.LOCAL\\WS01": {
+                "password": "valid",
+                "username": "Admin",
+                "laps_type": "legacy",
+                "computer_name": "WS01$",
+                "expiration": (now + timedelta(hours=2)).isoformat(),
+            },
+            "CORP.LOCAL\\WS02": {
+                "password": "expired",
+                "username": "Admin",
+                "laps_type": "legacy",
+                "computer_name": "WS02$",
+                "expiration": (now - timedelta(hours=2)).isoformat(),
+            },
+        }
+        mock_get_cache.return_value = mock_cache
+
+        result = LAPSCache.load_from_persistent_cache("corp.local")
+
+        assert result is None
+        mock_cache.delete.assert_called_once_with("laps", "CORP.LOCAL\\WS02")
+

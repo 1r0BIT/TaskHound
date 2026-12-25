@@ -98,7 +98,7 @@ The README used to be 750 lines. It was getting out of hand. Here's where everyt
 | [Loot & Credentials](docs/loot-and-credentials.md) | LSA extraction, DPAPI, `--loot`, `--loot files`, credential validation |
 | [Output Formats](docs/output-formats.md) | Plain/JSON/CSV/HTML, directory structure |
 | [OPSEC](docs/opsec.md) | Detection surface, `--opsec`, per-protocol disable flags |
-| [Configuration](docs/configuration.md) | TOML config files, precedence, environment variables |
+| [Configuration](docs/configuration.md) | TOML config files, lookup order, precedence |
 | [Offline Analysis](docs/offline-analysis.md) | `--offline`, `--offline-disk`, registry hive parsing |
 | [Advanced Usage](docs/advanced.md) | Threading, auto-targets, SID resolution, caching, BOF |
 

@@ -416,6 +416,7 @@ def load_from_disk(
     no_backup: bool = False,
     verbose: bool = False,
     debug: bool = False,
+    windows_root: Path | None = None,
 ) -> tuple[str | None, str | None]:
     """
     Load tasks and DPAPI data from a mounted Windows filesystem.
@@ -432,13 +433,15 @@ def load_from_disk(
         no_backup: If True, skip creating backup (ephemeral analysis)
         verbose: Enable verbose output
         debug: Enable debug output
+        windows_root: Pre-detected Windows root (searched if omitted)
 
     Returns:
         Tuple of (hostname, backup_path) or (None, None) on failure.
         If no_backup=True, backup_path will be a temp directory.
     """
     # Find Windows root
-    windows_root = find_windows_root(mount_path)
+    if windows_root is None:
+        windows_root = find_windows_root(mount_path)
     if windows_root is None:
         warn(f"Could not find Windows directory in mount: {mount_path}")
         warn("Make sure the mount contains a Windows/ folder")

@@ -74,6 +74,9 @@ from impacket.dcerpc.v5.rpcrt import RPC_C_AUTHN_GSS_NEGOTIATE, RPC_C_AUTHN_LEVE
 from taskhound.utils.logging import debug as log_debug
 from taskhound.utils.logging import warn
 
+from .svcctl import _close_dce_pipe
+from .tasks import strip_task_root
+
 
 class CredentialStatus(Enum):
     """
@@ -142,9 +145,9 @@ class TaskRunInfo:
 #
 # PRACTICAL IMPLICATIONS:
 # 1. PASSWORD_VALID_CODES: Task actually ran - creds were valid AT THAT TIME
-# 2. PASSWORD_INVALID_CODES: Kept for documentation only - never seen via RPC
-# 3. ACCOUNT_BLOCKED_CODES: Kept for documentation only - never seen via RPC
-# 4. The heuristics (pwdLastSet comparison, schedule analysis) are the ONLY
+# 2. Failure codes (wrong password, blocked account, batch-logon denied) are
+#    not recorded by Windows and never appear via RPC
+# 3. The heuristics (pwdLastSet comparison, schedule analysis) are the ONLY
 #    reliable way to detect stale credentials
 #
 # Error codes like ERROR_LOGON_TYPE_NOT_GRANTED (0x80070569) are theoretically
@@ -175,69 +178,6 @@ PASSWORD_VALID_CODES: set[int] = {
     # 0x800704C3,  # ERROR_LOGON_NOT_GRANTED - never seen in practice
     # 0xC000006E,  # STATUS_ACCOUNT_RESTRICTION - never seen in practice
     # 0x8007052F,  # ERROR_ACCOUNT_RESTRICTION - never seen in practice
-}
-
-# Subset of PASSWORD_VALID_CODES: Task can actually run (hijackable for execution)
-TASK_RUNNABLE_CODES: set[int] = {
-    0x00000000,  # SUCCESS
-    0x00000001,  # ERROR_INVALID_FUNCTION
-    0x00000002,  # ERROR_FILE_NOT_FOUND
-    0x00000005,  # ERROR_ACCESS_DENIED
-    0x0000007B,  # ERROR_INVALID_NAME
-    0x000000C1,  # ERROR_BAD_EXE_FORMAT
-    0x800700C1,  # ERROR_BAD_EXE_FORMAT (HRESULT)
-    0x80070002,  # ERROR_FILE_NOT_FOUND (HRESULT)
-    0x80070005,  # E_ACCESSDENIED (HRESULT)
-    0xE0434352,  # COR_E_EXCEPTION - .NET CLR unhandled exception
-}
-
-# =============================================================================
-# CODES BELOW ARE KEPT FOR DOCUMENTATION ONLY
-# They will NEVER appear via SchRpcGetLastRunInfo - Windows doesn't record them
-# =============================================================================
-
-# Password is WRONG or user doesn't exist
-# These errors are returned at task CREATION time (SchRpcRegisterTask), not runtime.
-# If a task was created, the password was valid at creation - these won't appear later.
-PASSWORD_INVALID_CODES: set[int] = {
-    0x8007052E,  # ERROR_LOGON_FAILURE - wrong password (Win32 0x052E = 1326)
-    0xC000006D,  # STATUS_LOGON_FAILURE (NTSTATUS)
-    0x80070525,  # ERROR_NO_SUCH_USER (Win32 0x0525 = 1317)
-    0xC0000064,  # STATUS_NO_SUCH_USER (NTSTATUS)
-    0x8004130F,  # SCHED_E_ACCOUNT_INFORMATION_NOT_SET
-    0x80041310,  # SCHED_E_ACCOUNT_NAME_NOT_FOUND
-}
-
-# Account blocked - these theoretically could appear if account status changed
-# after a successful run, but testing shows they're also not recorded.
-# Windows just keeps showing the last successful run info.
-ACCOUNT_BLOCKED_CODES: set[int] = {
-    # Password expired
-    0x8007056A,  # ERROR_PASSWORD_EXPIRED (Win32 0x056A = 1386)
-    0xC0000071,  # STATUS_PASSWORD_EXPIRED (NTSTATUS)
-    0x80070774,  # ERROR_PASSWORD_MUST_CHANGE (Win32 0x0774 = 1908)
-    0xC0000224,  # STATUS_PASSWORD_MUST_CHANGE (NTSTATUS)
-    # Account disabled/locked/expired
-    0x80070533,  # ERROR_ACCOUNT_DISABLED (Win32 0x0533 = 1331)
-    0xC0000072,  # STATUS_ACCOUNT_DISABLED (NTSTATUS)
-    0x80070775,  # ERROR_ACCOUNT_LOCKED_OUT (Win32 0x0775 = 1909)
-    0xC0000234,  # STATUS_ACCOUNT_LOCKED_OUT (NTSTATUS)
-    0xC0000193,  # STATUS_ACCOUNT_EXPIRED (NTSTATUS)
-    # Logon time/workstation restrictions
-    0x80070530,  # ERROR_INVALID_LOGON_HOURS (Win32 0x0530 = 1328)
-    0xC000006F,  # STATUS_INVALID_LOGON_HOURS (NTSTATUS)
-    0x80070531,  # ERROR_INVALID_WORKSTATION (Win32 0x0531 = 1329)
-    0xC0000070,  # STATUS_INVALID_WORKSTATION (NTSTATUS)
-}
-
-# Account restriction codes - theoretically "password valid but can't batch logon"
-# These are NEVER seen in practice via RPC - kept for reference only
-ACCOUNT_RESTRICTED_CODES: set[int] = {
-    0x80070569,  # ERROR_LOGON_TYPE_NOT_GRANTED (no "batch logon" right)
-    0xC000015B,  # STATUS_LOGON_TYPE_NOT_GRANTED (NTSTATUS)
-    0x800704C3,  # ERROR_LOGON_NOT_GRANTED
-    0xC000006E,  # STATUS_ACCOUNT_RESTRICTION
-    0x8007052F,  # ERROR_ACCOUNT_RESTRICTION (Win32 0x052F = 1327)
 }
 
 # Task Scheduler specific codes (SCHED_S_* and SCHED_E_*) not in impacket
@@ -344,6 +284,8 @@ class TaskSchedulerRPC:
         aes_key: str = "",
         kerberos: bool = False,
         dc_ip: str = "",
+        smb=None,
+        timeout: int = 60,
     ):
         """
         Initialize Task Scheduler RPC client.
@@ -358,6 +300,8 @@ class TaskSchedulerRPC:
             aes_key: Kerberos AES key (optional, 128 or 256-bit)
             kerberos: Use Kerberos authentication
             dc_ip: Domain Controller IP for KDC (optional)
+            smb: Existing authenticated SMBConnection to reuse (optional)
+            timeout: Connect timeout in seconds
         """
         self.target = target
         self.domain = domain
@@ -368,17 +312,21 @@ class TaskSchedulerRPC:
         self.aes_key = aes_key
         self.kerberos = kerberos
         self.dc_ip = dc_ip
+        self.smb = smb
+        self.timeout = timeout
         self._dce = None
         self._connection_lost = False
 
-    def connect(self) -> bool:
-        """
-        Establish RPC connection to Task Scheduler service.
-
-        Returns:
-            True if connection successful, False otherwise
-        """
-        try:
+    def _create_transport(self):
+        """Build the DCEP transport for \\pipe\\atsvc (reusing smb if given)."""
+        if self.smb is not None:
+            rpc_transport = transport.SMBTransport(
+                self.smb.getRemoteName(),
+                filename=r"\atsvc",
+                smb_connection=self.smb,
+                remote_host=self.smb.getRemoteHost(),
+            )
+        else:
             binding = f"ncacn_np:{self.target}[\\pipe\\atsvc]"
             rpc_transport = transport.DCERPCTransportFactory(binding)
             rpc_transport.set_credentials(
@@ -395,6 +343,23 @@ class TaskSchedulerRPC:
                 kdc_host = self.dc_ip or self.target
                 rpc_transport.set_kerberos(True, kdcHost=kdc_host)
                 log_debug(f"Using Kerberos authentication for RPC (KDC: {kdc_host})")
+
+        if self.timeout is not None:
+            set_timeout = getattr(rpc_transport, "set_connect_timeout", None)
+            if callable(set_timeout):
+                set_timeout(self.timeout)
+        return rpc_transport
+
+    def connect(self) -> bool:
+        """
+        Establish RPC connection to Task Scheduler service.
+
+        Returns:
+            True if connection successful, False otherwise
+        """
+        self.disconnect()
+        try:
+            rpc_transport = self._create_transport()
 
             self._dce = rpc_transport.get_dce_rpc()
             if self._dce is None:
@@ -413,24 +378,23 @@ class TaskSchedulerRPC:
 
         except Exception as e:
             log_debug(f"Failed to connect to Task Scheduler RPC: {e}")
+            self.disconnect()
             return False
 
     def disconnect(self) -> None:
-        """Close RPC connection."""
-        if self._dce:
+        """Close RPC connection.
+
+        When reusing a shared SMBConnection only the atsvc pipe handle is
+        closed so the IPC$ tree stays usable for other RPC operations.
+        """
+        dce, self._dce = self._dce, None
+        if dce is None:
+            return
+        with contextlib.suppress(Exception):
+            _close_dce_pipe(dce)
+        if self.smb is None:
             with contextlib.suppress(Exception):
-                self._dce.disconnect()
-            self._dce = None
-
-    def __enter__(self):
-        """Context manager entry."""
-        self.connect()
-        return self
-
-    def __exit__(self, exc_type, exc_val, exc_tb):
-        """Context manager exit."""
-        self.disconnect()
-        return False
+                dce.disconnect()
 
     def get_task_run_info(self, task_path: str) -> TaskRunInfo | None:
         """
@@ -526,36 +490,16 @@ class TaskSchedulerRPC:
         # If task has a LastRunTime, it ran successfully at some point
         # The return code tells us about the COMMAND execution, not auth
         if code in PASSWORD_VALID_CODES:
-            hijackable = code in TASK_RUNNABLE_CODES
-            if hijackable:
-                return (CredentialStatus.VALID, True, True, detail)
-            else:
-                # Command had issues but task ran (auth succeeded)
-                return (CredentialStatus.VALID, True, True, f"{detail} (task ran)")
+            return (CredentialStatus.VALID, True, True, detail)
 
-        # These codes should theoretically never appear via RPC, but handle them
-        # for robustness. If we somehow see them, report accordingly.
-        elif code in PASSWORD_INVALID_CODES:
-            # Should never happen - kept for safety
-            return (CredentialStatus.INVALID, False, False, f"{detail} (unexpected via RPC)")
-
-        elif code in ACCOUNT_BLOCKED_CODES:
-            # Should never happen - kept for safety
-            return (CredentialStatus.BLOCKED, False, False, f"{detail} (unexpected via RPC)")
-
-        elif code in ACCOUNT_RESTRICTED_CODES:
-            # Should never happen - kept for safety
-            return (CredentialStatus.VALID_RESTRICTED, True, False, f"{detail} (unexpected via RPC)")
-
-        else:
-            # Unknown code but task ran (has LastRunTime) - assume valid
-            # The return code is from the command, not authentication
-            return (
-                CredentialStatus.VALID,
-                True,
-                True,
-                f"{detail} (task executed, assuming valid)",
-            )
+        # Unknown code but task ran (has LastRunTime) - assume valid
+        # The return code is from the command, not authentication
+        return (
+            CredentialStatus.VALID,
+            True,
+            True,
+            f"{detail} (task executed, assuming valid)",
+        )
 
     def validate_specific_tasks(
         self, task_paths: list[str]
@@ -577,10 +521,6 @@ class TaskSchedulerRPC:
         """
         results = {}
 
-        # Task root prefix from SMB crawling
-        SMB_TASK_PREFIX = "Windows\\System32\\Tasks\\"
-        SMB_TASK_PREFIX_ALT = "Windows/System32/Tasks/"
-
         # Track if we need to reconnect (Kerberos connections can drop after errors)
         for original_path in task_paths:
             # Reconnect if connection was lost (common with Kerberos after RPC errors)
@@ -594,20 +534,11 @@ class TaskSchedulerRPC:
             # Convert SMB path to RPC path
             # SMB: "Windows\System32\Tasks\HIGH_PRIV_CREDS"
             # RPC: "\HIGH_PRIV_CREDS"
-            rpc_path = original_path
-
-            # Strip SMB task root prefix
-            if rpc_path.startswith(SMB_TASK_PREFIX):
-                rpc_path = rpc_path[len(SMB_TASK_PREFIX):]
-            elif rpc_path.startswith(SMB_TASK_PREFIX_ALT):
-                rpc_path = rpc_path[len(SMB_TASK_PREFIX_ALT):]
+            rpc_path = strip_task_root(original_path.replace("/", "\\"))
 
             # Ensure path starts with backslash for RPC
             if not rpc_path.startswith("\\"):
                 rpc_path = "\\" + rpc_path
-
-            # Normalize path separators (SMB uses \, RPC uses \)
-            rpc_path = rpc_path.replace("/", "\\")
 
             log_debug(f"Validating credentials for task: {rpc_path} (SMB: {original_path})")
             run_info = self.get_task_run_info(rpc_path)

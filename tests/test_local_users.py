@@ -94,3 +94,55 @@ class TestEnumerateLocalUsers:
         assert result == {"localadmin": 500}
         cached = get_cache().get("local_users", "TARGET01.DOMAIN.LAB")
         assert cached == {"localadmin": 500}
+
+    def test_failure_after_connect_closes_handles_and_disconnects(self):
+        """SAMR failure mid-enumeration must still close handles and disconnect."""
+        from taskhound.smb.local_users import enumerate_local_users
+
+        smb = MagicMock()
+        smb.getRemoteName.return_value = "TARGET02"
+        smb.getRemoteHost.return_value = "10.0.0.6"
+        smb.getServerName.return_value = "TARGET02"
+
+        with patch("taskhound.smb.local_users.transport") as mock_transport, \
+             patch("taskhound.smb.local_users.samr") as mock_samr:
+            mock_dce = MagicMock()
+            mock_transport.SMBTransport.return_value.get_dce_rpc.return_value = mock_dce
+            mock_samr.MSRPC_UUID_SAMR = "fake-uuid"
+            mock_samr.USER_NORMAL_ACCOUNT = 0x10
+            mock_samr.hSamrConnect5.return_value = {"ServerHandle": "server-h"}
+            mock_samr.hSamrLookupDomainInSamServer.return_value = {"DomainId": MagicMock()}
+            mock_samr.hSamrOpenDomain.return_value = {"DomainHandle": "domain-h"}
+            mock_samr.hSamrEnumerateUsersInDomain.side_effect = Exception("rpc_s_access_denied")
+
+            result = enumerate_local_users(smb, "TARGET02.DOMAIN.LAB")
+
+        assert result == {}
+        close_calls = [call.args for call in mock_samr.hSamrCloseHandle.call_args_list]
+        assert (mock_dce, "domain-h") in close_calls
+        assert (mock_dce, "server-h") in close_calls
+        mock_dce.disconnect.assert_called_once()
+
+    def test_failure_after_connect_before_domain_open_disconnects(self):
+        """Lookup failure must close the server handle and disconnect the pipe."""
+        from taskhound.smb.local_users import enumerate_local_users
+
+        smb = MagicMock()
+        smb.getRemoteName.return_value = "TARGET03"
+        smb.getRemoteHost.return_value = "10.0.0.7"
+        smb.getServerName.return_value = "TARGET03"
+
+        with patch("taskhound.smb.local_users.transport") as mock_transport, \
+             patch("taskhound.smb.local_users.samr") as mock_samr:
+            mock_dce = MagicMock()
+            mock_transport.SMBTransport.return_value.get_dce_rpc.return_value = mock_dce
+            mock_samr.MSRPC_UUID_SAMR = "fake-uuid"
+            mock_samr.USER_NORMAL_ACCOUNT = 0x10
+            mock_samr.hSamrConnect5.return_value = {"ServerHandle": "server-h"}
+            mock_samr.hSamrLookupDomainInSamServer.side_effect = Exception("access denied")
+
+            result = enumerate_local_users(smb, "TARGET03.DOMAIN.LAB")
+
+        assert result == {}
+        mock_samr.hSamrCloseHandle.assert_called_once_with(mock_dce, "server-h")
+        mock_dce.disconnect.assert_called_once()

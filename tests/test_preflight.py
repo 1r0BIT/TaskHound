@@ -93,6 +93,37 @@ class TestPreflightSMBChecks:
         )
         mock_conn.close.assert_called_once()
 
+    @patch("taskhound.smb.connection.smb_connect")
+    def test_preflight_passes_password_and_hashes_separately(self, mock_smb):
+        """Password and hashes are forwarded as distinct kwargs (no sniffing)."""
+        mock_smb.return_value = MagicMock()
+
+        preflight_credential_check(
+            domain="corp.local",
+            username="user",
+            password="P@ss:word",
+            hashes=None,
+            kerberos=False,
+            dc_ip="10.0.0.1",
+            timeout=5,
+        )
+        assert mock_smb.call_args.kwargs["password"] == "P@ss:word"
+        assert mock_smb.call_args.kwargs["hashes"] is None
+
+        mock_smb.reset_mock()
+        hash_str = "aad3b435b51404eeaad3b435b51404ee:11223344556677889900aabbccddeeff"
+        preflight_credential_check(
+            domain="corp.local",
+            username="user",
+            password=None,
+            hashes=hash_str,
+            kerberos=False,
+            dc_ip="10.0.0.1",
+            timeout=5,
+        )
+        assert mock_smb.call_args.kwargs["password"] is None
+        assert mock_smb.call_args.kwargs["hashes"] == hash_str
+
 
 class TestPreflightLDAPChecks:
     """Tests for dedicated LDAP credential validation."""
@@ -125,6 +156,71 @@ class TestPreflightLDAPChecks:
                     ldap_password="badpass",
                 )
             assert exc_info.value.code == 1
+
+    @patch("taskhound.smb.connection.smb_connect")
+    def test_preflight_ldap_passes_hash_credentials(self, mock_smb):
+        """Dedicated LDAP auth must pass parsed --ldap-hashes to LDAPConnection.login."""
+        mock_smb.return_value = MagicMock()
+        hash_str = "aad3b435b51404eeaad3b435b51404ee:11223344556677889900aabbccddeeff"
+
+        with patch("taskhound.auth.context.effective_ldap_creds") as mock_eff, \
+             patch("impacket.ldap.ldap.LDAPConnection") as mock_ldap_cls:
+            mock_eff.return_value = ("corp.local", "ldapuser", None, hash_str)
+            mock_ldap_conn = MagicMock()
+            mock_ldap_cls.return_value = mock_ldap_conn
+
+            preflight_credential_check(
+                domain="corp.local",
+                username="mainuser",
+                password="mainpass",
+                hashes=None,
+                kerberos=False,
+                dc_ip="10.0.0.1",
+                timeout=5,
+                ldap_user="ldapuser",
+                ldap_hashes=hash_str,
+            )
+
+            mock_ldap_conn.login.assert_called_once_with(
+                "ldapuser",
+                "",
+                "corp.local",
+                lmhash="aad3b435b51404eeaad3b435b51404ee",
+                nthash="11223344556677889900aabbccddeeff",
+            )
+            mock_ldap_conn.search.assert_called_once()
+
+    @patch("taskhound.smb.connection.smb_connect")
+    def test_preflight_ldap_passes_nt_only_hash(self, mock_smb):
+        """A lone NT hash (no LM prefix) must be passed as nthash with empty lmhash."""
+        mock_smb.return_value = MagicMock()
+        nt_hash = "11223344556677889900aabbccddeeff"
+
+        with patch("taskhound.auth.context.effective_ldap_creds") as mock_eff, \
+             patch("impacket.ldap.ldap.LDAPConnection") as mock_ldap_cls:
+            mock_eff.return_value = ("corp.local", "ldapuser", None, nt_hash)
+            mock_ldap_conn = MagicMock()
+            mock_ldap_cls.return_value = mock_ldap_conn
+
+            preflight_credential_check(
+                domain="corp.local",
+                username="mainuser",
+                password="mainpass",
+                hashes=None,
+                kerberos=False,
+                dc_ip="10.0.0.1",
+                timeout=5,
+                ldap_user="ldapuser",
+                ldap_hashes=nt_hash,
+            )
+
+            mock_ldap_conn.login.assert_called_once_with(
+                "ldapuser",
+                "",
+                "corp.local",
+                lmhash="",
+                nthash=nt_hash,
+            )
 
     @patch("taskhound.smb.connection.smb_connect")
     def test_preflight_skips_ldap_when_no_ldap(self, mock_smb):

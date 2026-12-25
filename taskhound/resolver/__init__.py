@@ -11,7 +11,6 @@
 from .backends import (
     batch_get_user_attributes,
     extract_domain_sid_from_hv,
-    get_discovered_gc_server,
     resolve_name_to_sid_via_ldap,
     resolve_sid_from_bloodhound,
     resolve_sid_via_bloodhound_api,
@@ -39,7 +38,6 @@ from .name_to_sid import prefetch_computer_sids, resolve_name_to_sid
 # NETBIOS resolution
 from .netbios import (
     get_netbios_cache,
-    resolve_netbios_to_fqdn,
     set_netbios_ldap_credentials,
 )
 from .sid_to_name import format_runas_with_sid_resolution, resolve_sid
@@ -50,7 +48,6 @@ from .tier0 import (
     TIER0_BUILTIN_SIDS,
     TIER0_GROUP_RIDS,
     Tier0Cache,
-    check_tier0_membership,
     fetch_tier0_members,
 )
 
@@ -77,7 +74,6 @@ __all__ = [
     "prefetch_computer_sids",
     # NETBIOS
     "set_netbios_ldap_credentials",
-    "resolve_netbios_to_fqdn",
     "get_netbios_cache",
     # Trusts
     "TrustInfo",
@@ -93,7 +89,6 @@ __all__ = [
     "resolve_trust_sid_to_name",
     # Tier-0
     "fetch_tier0_members",
-    "check_tier0_membership",
     "TIER0_GROUP_RIDS",
     "TIER0_ACCOUNT_RIDS",
     "TIER0_BUILTIN_SIDS",
@@ -119,5 +114,4 @@ __all__ = [
     "resolve_sid_via_bloodhound_api",
     "resolve_name_to_sid_via_ldap",
     "batch_get_user_attributes",
-    "get_discovered_gc_server",
 ]

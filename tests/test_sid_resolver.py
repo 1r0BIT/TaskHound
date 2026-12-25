@@ -2,13 +2,14 @@
 Tests for SID resolver utilities.
 """
 import struct
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import pytest
 
 from taskhound.resolver import (
     binary_to_sid,
     is_sid,
+    resolve_sid,
     resolve_sid_from_bloodhound,
     sid_to_binary,
 )
@@ -908,18 +909,6 @@ class TestCrossTrustResolution:
         )
         assert result is True
 
-    def test_known_domain_prefixes_type_hint_is_dict(self):
-        """resolve_sid known_domain_prefixes should be Dict[str, str]"""
-        import inspect
-
-        from taskhound.resolver import resolve_sid
-
-        sig = inspect.signature(resolve_sid)
-        known_domain_prefixes_param = sig.parameters['known_domain_prefixes']
-
-        # Check the annotation includes Dict
-        annotation_str = str(known_domain_prefixes_param.annotation)
-        assert "Dict" in annotation_str or "dict" in annotation_str
 
     def test_external_trust_skips_gc_for_all_rids(self):
         """EXTERNAL trusts should ALWAYS skip GC, not just for well-known RIDs"""
@@ -1040,45 +1029,48 @@ class TestDcLsarpcResolution:
         )
         assert result is None
 
-    def test_resolve_sid_accepts_no_rpc_parameter(self):
-        """resolve_sid should accept no_rpc parameter"""
-        import inspect
-
-        from taskhound.resolver import resolve_sid
-
-        sig = inspect.signature(resolve_sid)
-        params = list(sig.parameters.keys())
-        assert "no_rpc" in params
-
-    def test_resolve_sid_accepts_aes_key_parameter(self):
-        """resolve_sid should accept aes_key parameter"""
-        import inspect
-
-        from taskhound.resolver import resolve_sid
-
-        sig = inspect.signature(resolve_sid)
-        params = list(sig.parameters.keys())
-        assert "aes_key" in params
-
-    def test_format_runas_accepts_no_rpc_parameter(self):
-        """format_runas_with_sid_resolution should accept no_rpc parameter"""
-        import inspect
+    def test_format_runas_forwards_no_rpc(self):
+        """format_runas_with_sid_resolution must forward no_rpc to resolve_sid"""
+        from unittest.mock import patch
 
         from taskhound.resolver import format_runas_with_sid_resolution
 
-        sig = inspect.signature(format_runas_with_sid_resolution)
-        params = list(sig.parameters.keys())
-        assert "no_rpc" in params
+        with patch(
+            'taskhound.resolver.sid_to_name.resolve_sid',
+            return_value=("resolved", "resolved"),
+        ) as mock_resolve:
+            display, resolved = format_runas_with_sid_resolution(
+                "S-1-5-21-111-222-333-1500",
+                no_rpc=True,
+            )
 
-    def test_format_runas_accepts_aes_key_parameter(self):
-        """format_runas_with_sid_resolution should accept aes_key parameter"""
-        import inspect
+        assert display == "resolved"
+        assert resolved == "resolved"
+        kwargs = mock_resolve.call_args.kwargs
+        assert kwargs["sid"] == "S-1-5-21-111-222-333-1500"
+        assert kwargs["no_rpc"] is True
+
+    def test_format_runas_forwards_aes_key(self):
+        """format_runas_with_sid_resolution must forward aes_key to resolve_sid"""
+        from unittest.mock import patch
 
         from taskhound.resolver import format_runas_with_sid_resolution
 
-        sig = inspect.signature(format_runas_with_sid_resolution)
-        params = list(sig.parameters.keys())
-        assert "aes_key" in params
+        aes_key = "ab" * 16
+        with patch(
+            'taskhound.resolver.sid_to_name.resolve_sid',
+            return_value=("resolved", "resolved"),
+        ) as mock_resolve:
+            display, resolved = format_runas_with_sid_resolution(
+                "S-1-5-21-111-222-333-1500",
+                aes_key=aes_key,
+            )
+
+        assert display == "resolved"
+        assert resolved == "resolved"
+        kwargs = mock_resolve.call_args.kwargs
+        assert kwargs["sid"] == "S-1-5-21-111-222-333-1500"
+        assert kwargs["aes_key"] == aes_key
 
     def test_no_rpc_disables_target_lsarpc(self):
         """no_rpc=True should prevent target LSARPC resolution"""
@@ -1155,3 +1147,219 @@ class TestDcLsarpcResolution:
 
                 # DC LSARPC should be called after GC fails
                 assert mock_dc.called
+
+
+class TestResolverCorrectnessAndPerformance:
+    """Regression tests for P1-2/P1-3 resolver fixes."""
+
+    @pytest.fixture(autouse=True)
+    def _clear_connection_cache(self):
+        from taskhound.utils.ldap import clear_ldap_connection_cache
+
+        clear_ldap_connection_cache()
+        yield
+        clear_ldap_connection_cache()
+
+    def test_bloodhound_falls_back_to_bhce_sam_field(self):
+        mock_loader = MagicMock()
+        mock_loader.loaded = True
+        mock_loader.hv_sids = {
+            "S-1-5-21-123-1001": {"sam": "bhce_admin"}
+        }
+
+        assert resolve_sid_from_bloodhound("S-1-5-21-123-1001", mock_loader) == "bhce_admin"
+
+    @patch('taskhound.resolver.sid_to_name.resolve_sid_via_ldap')
+    @patch('taskhound.resolver.sid_to_name.resolve_sid_from_bloodhound')
+    @patch('taskhound.resolver.sid_to_name.resolve_sid_via_dc_lsarpc', return_value=None)
+    def test_aes_key_only_attempts_ldap_and_forwards_key(self, mock_dc, mock_bh, mock_ldap):
+        mock_bh.return_value = None
+        mock_ldap.return_value = None
+        aes_key = "aa" * 32
+
+        with patch('taskhound.resolver.sid_to_name.get_cache', return_value=None):
+            resolve_sid(
+                "S-1-5-21-111-222-333-1234",
+                no_ldap=False,
+                domain="corp.local",
+                dc_ip="10.0.0.1",
+                username="admin",
+                aes_key=aes_key,
+                local_domain_sid_prefix="S-1-5-21-111-222-333",
+            )
+
+        mock_ldap.assert_called_once()
+        kwargs = mock_ldap.call_args.kwargs
+        assert kwargs["aes_key"] == aes_key
+        assert kwargs["kerberos"] is True
+
+    @patch('taskhound.resolver.sid_to_name.resolve_sid_via_global_catalog')
+    @patch('taskhound.resolver.sid_to_name.resolve_sid_via_dc_lsarpc')
+    @patch('taskhound.resolver.sid_to_name.resolve_sid_from_bloodhound')
+    def test_foreign_gc_receives_aes_key(self, mock_bh, mock_dc, mock_gc):
+        mock_bh.return_value = None
+        mock_dc.return_value = None
+        mock_gc.return_value = None
+        aes_key = "bb" * 32
+
+        with patch('taskhound.resolver.sid_to_name.get_cache', return_value=None):
+            resolve_sid(
+                "S-1-5-21-444-555-666-1001",
+                no_ldap=False,
+                no_rpc=True,
+                domain="corp.local",
+                dc_ip="10.0.0.1",
+                username="admin",
+                aes_key=aes_key,
+                local_domain_sid_prefix="S-1-5-21-111-222-333",
+            )
+
+        mock_gc.assert_called_once()
+        kwargs = mock_gc.call_args.kwargs
+        assert kwargs["aes_key"] == aes_key
+        assert kwargs["kerberos"] is True
+
+    @patch('taskhound.resolver.backends.ldap.get_ldap_connection')
+    def test_resolve_sid_via_ldap_forwards_aes_key(self, mock_get_conn):
+        from taskhound.resolver import resolve_sid_via_ldap
+
+        conn = MagicMock()
+        conn.search.return_value = []
+        mock_get_conn.return_value = conn
+        aes_key = "cc" * 32
+
+        result = resolve_sid_via_ldap(
+            "S-1-5-21-111-222-333-1001",
+            "corp.local",
+            dc_ip="10.0.0.1",
+            username="admin",
+            aes_key=aes_key,
+        )
+
+        assert result is None
+        mock_get_conn.assert_called_once()
+        assert mock_get_conn.call_args.kwargs["aes_key"] == aes_key
+
+    @patch('taskhound.resolver.backends.ldap.get_ldap_connection')
+    def test_resolve_name_to_sid_via_ldap_forwards_aes_key(self, mock_get_conn):
+        from taskhound.resolver import resolve_name_to_sid_via_ldap
+
+        conn = MagicMock()
+        conn.search.return_value = []
+        mock_get_conn.return_value = conn
+        aes_key = "dd" * 32
+
+        with patch('taskhound.resolver.backends.ldap.get_cache', return_value=None):
+            result = resolve_name_to_sid_via_ldap(
+                "HOSTX",
+                "corp.local",
+                is_computer=True,
+                dc_ip="10.0.0.1",
+                username="admin",
+                aes_key=aes_key,
+            )
+
+        assert result is None
+        mock_get_conn.assert_called_once()
+        assert mock_get_conn.call_args.kwargs["aes_key"] == aes_key
+
+    @patch('taskhound.resolver.backends.ldap.resolve_name_to_sid_via_ldap')
+    def test_resolve_name_to_sid_forwards_aes_key(self, mock_backend):
+        from taskhound.resolver import resolve_name_to_sid
+
+        mock_backend.return_value = None
+        aes_key = "ee" * 32
+
+        with patch('taskhound.utils.cache_manager.get_cache', return_value=None):
+            result = resolve_name_to_sid(
+                "HOSTY",
+                "corp.local",
+                is_computer=True,
+                username="admin",
+                aes_key=aes_key,
+            )
+
+        assert result is None
+        mock_backend.assert_called_once()
+        assert mock_backend.call_args.kwargs["aes_key"] == aes_key
+
+    @patch('taskhound.utils.ldap.get_global_catalog_connection')
+    def test_resolve_sid_via_global_catalog_forwards_aes_key(self, mock_gc_conn):
+        from taskhound.resolver import resolve_sid_via_global_catalog
+
+        conn = MagicMock()
+        conn.search.return_value = []
+        mock_gc_conn.return_value = conn
+        aes_key = "ff" * 32
+
+        result = resolve_sid_via_global_catalog(
+            "S-1-5-21-111-222-333-1001",
+            "corp.local",
+            gc_server="10.0.0.2",
+            username="admin",
+            aes_key=aes_key,
+        )
+
+        assert result is None
+        mock_gc_conn.assert_called_once()
+        assert mock_gc_conn.call_args.kwargs["aes_key"] == aes_key
+
+    @patch('taskhound.utils.ldap.get_ldap_connection')
+    def test_fetch_known_domain_sids_forwards_aes_key(self, mock_get_conn):
+        from taskhound.resolver import fetch_known_domain_sids_via_ldap
+
+        conn = MagicMock()
+        conn.search.return_value = []
+        mock_get_conn.return_value = conn
+        aes_key = "12" * 32
+
+        fetch_known_domain_sids_via_ldap(
+            domain="corp.local",
+            dc_ip="10.0.0.1",
+            username="admin",
+            aes_key=aes_key,
+        )
+
+        mock_get_conn.assert_called_once()
+        assert mock_get_conn.call_args.kwargs["aes_key"] == aes_key
+
+    @patch('taskhound.resolver.backends.ldap.invalidate_ldap_connections')
+    @patch('taskhound.resolver.backends.ldap.get_ldap_connection')
+    def test_resolve_sid_via_ldap_invalidates_on_search_error(self, mock_get_conn, mock_invalidate):
+        from taskhound.resolver import resolve_sid_via_ldap
+
+        conn = MagicMock()
+        conn.search.side_effect = OSError("broken pipe")
+        mock_get_conn.return_value = conn
+
+        result = resolve_sid_via_ldap(
+            "S-1-5-21-111-222-333-1001",
+            "corp.local",
+            dc_ip="10.0.0.1",
+            username="admin",
+            password="pass",
+        )
+
+        assert result is None
+        mock_invalidate.assert_called_once_with("ldap")
+
+    @patch('taskhound.utils.ldap.ldap_impacket.LDAPConnection')
+    def test_resolve_distinct_sids_reuses_one_ldap_connection(self, mock_ldap_class):
+        from taskhound.resolver import resolve_sid_via_ldap
+
+        conn = MagicMock()
+        conn.search.return_value = []
+        mock_ldap_class.return_value = conn
+
+        sids = [f"S-1-5-21-111-222-333-{1000 + i}" for i in range(10)]
+        for sid in sids:
+            resolve_sid_via_ldap(
+                sid,
+                "corp.local",
+                dc_ip="10.0.0.1",
+                username="admin",
+                password="pass",
+            )
+
+        assert mock_ldap_class.call_count == 1
+        assert conn.search.call_count == len(sids)

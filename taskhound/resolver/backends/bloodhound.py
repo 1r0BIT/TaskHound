@@ -24,8 +24,12 @@ def resolve_sid_from_bloodhound(sid: str, hv_loader: HighValueLoader | None) -> 
     # Check if SID exists in BloodHound data
     user_data = hv_loader.hv_sids.get(sid)
     if user_data:
-        # Try to get samaccountname or name
-        username = user_data.get("samaccountname") or user_data.get("name")
+        # Try samAccountName, then BHCE's "sam" field, then display name
+        username = (
+            user_data.get("samaccountname")
+            or user_data.get("sam")
+            or user_data.get("name")
+        )
         if username:
             info(f"Resolved SID {sid} to {username} via BloodHound data")
             return username.strip().strip('"')

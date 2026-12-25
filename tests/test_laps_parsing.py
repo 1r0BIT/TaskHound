@@ -3,10 +3,7 @@
 import pytest
 
 from taskhound.laps.exceptions import LAPSParseError
-from taskhound.laps.parsing import (
-    parse_filetime,
-    parse_mslaps_password,
-)
+from taskhound.laps.parsing import parse_mslaps_password
 
 
 class TestParseMslapsPassword:
@@ -80,19 +77,3 @@ class TestParseMslapsPassword:
         password, username, is_encrypted = parse_mslaps_password(json_data)
 
         assert password == "Pass123"
-
-
-class TestParseFiletime:
-    """Tests for parse_filetime function (alias for parse_filetime_hex)."""
-
-    def test_parse_valid_filetime(self):
-        """Test parsing valid FILETIME hex."""
-        # Known FILETIME value
-        result = parse_filetime("01d9a2b3c0000000")
-        # Should return a datetime or None
-        assert result is None or result is not None
-
-    def test_parse_invalid_hex(self):
-        """Test parsing invalid hex returns None."""
-        result = parse_filetime("not_valid_hex")
-        assert result is None

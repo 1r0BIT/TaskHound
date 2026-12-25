@@ -67,7 +67,6 @@ class ServiceRow:
         reason: Classification reason
         password_analysis: Password age analysis result
         start_name: Account the service runs as (lpServiceStartName)
-        resolved_runas: Resolved username if start_name was a SID
         display_name: Human-readable service name
         binary_path: Executable path (lpBinaryPathName)
         start_type: Boot/System/Auto/Manual/Disabled
@@ -95,7 +94,6 @@ class ServiceRow:
 
     # Service identity
     start_name: str | None = None
-    resolved_runas: str | None = None
     display_name: str | None = None
     binary_path: str | None = None
     start_type: str | None = None

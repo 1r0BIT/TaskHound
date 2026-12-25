@@ -13,6 +13,11 @@
 from typing import Any
 
 from ..utils.logging import debug, status
+from .backends.ldap import (
+    NAME_TO_SID_CACHE_CATEGORY,
+    batch_resolve_computers_to_sid,
+    build_name_cache_key,
+)
 
 
 def resolve_name_to_sid(
@@ -25,6 +30,7 @@ def resolve_name_to_sid(
     password: str | None = None,
     hashes: str | None = None,
     kerberos: bool = False,
+    aes_key: str | None = None,
 ) -> str | None:
     """
     Resolve a username or computer name to its SID.
@@ -44,6 +50,7 @@ def resolve_name_to_sid(
         password: LDAP authentication password
         hashes: NTLM hashes for pass-the-hash
         kerberos: Use Kerberos authentication
+        aes_key: AES key for Kerberos authentication (128 or 256 bit)
 
     Returns:
         SID string (e.g., "S-1-5-21-..."), None if resolution fails
@@ -61,11 +68,11 @@ def resolve_name_to_sid(
             lookup_name = lookup_name.split(".")[0]
 
     cache = get_cache()
-    cache_key = f"name:{lookup_name}:{domain.upper() if domain else 'LOCAL'}"
+    cache_key = build_name_cache_key(name, domain, is_computer)
 
     # Tier 1: Check cache
     if cache:
-        cached = cache.get("name_to_sid", cache_key)
+        cached = cache.get(NAME_TO_SID_CACHE_CATEGORY, cache_key)
         if cached:
             debug(f"[Name→SID] Cache hit: {lookup_name} → {cached}")
             return cached
@@ -82,7 +89,7 @@ def resolve_name_to_sid(
                 if sid:
                     debug(f"[Name→SID] BloodHound hit: {lookup_name} → {sid}")
                     if cache:
-                        cache.set("name_to_sid", cache_key, sid)
+                        cache.set(NAME_TO_SID_CACHE_CATEGORY, cache_key, sid)
                     return sid
 
     # Tier 3: LDAP query
@@ -97,10 +104,11 @@ def resolve_name_to_sid(
         password=password,
         hashes=hashes,
         kerberos=kerberos,
+        aes_key=aes_key,
     )
 
     if sid and cache:
-        cache.set("name_to_sid", cache_key, sid)
+        cache.set(NAME_TO_SID_CACHE_CATEGORY, cache_key, sid)
 
     return sid
 
@@ -118,6 +126,7 @@ def prefetch_computer_sids(
     ldap_user: str | None = None,
     ldap_password: str | None = None,
     ldap_hashes: str | None = None,
+    aes_key: str | None = None,
 ) -> dict[str, str]:
     """
     Batch pre-fetch computer SIDs for known targets before scanning begins.
@@ -144,100 +153,112 @@ def prefetch_computer_sids(
         ldap_user: Override username for LDAP queries (takes precedence)
         ldap_password: Override password for LDAP queries (takes precedence)
         ldap_hashes: Override NTLM hashes for LDAP queries (takes precedence)
+        aes_key: AES key for Kerberos authentication (128 or 256 bit)
 
     Returns:
         Dict mapping normalized hostname -> SID for all resolved targets
     """
+    from ..auth.context import effective_ldap_creds
     from ..utils.cache_manager import get_cache
     from ..utils.helpers import is_ipv4
-    from .backends.ldap import resolve_name_to_sid_via_ldap
 
     if not targets:
         return {}
 
     resolved: dict[str, str] = {}
-    remaining: list[str] = []
     cache = get_cache()
 
+    effective_domain, effective_user, effective_password, effective_hashes = effective_ldap_creds(
+        domain, username, password, hashes, ldap_domain, ldap_user, ldap_password, ldap_hashes
+    )
+    # Cache keys use the effective LDAP domain so a later lookup that passes
+    # --ldap-domain finds the same entry that prefetch wrote.
+    cache_domain = effective_domain or domain
+
     # Normalize all target names
-    normalized_targets = {}
+    normalized_targets: dict[str, str] = {}
     for target in targets:
         # Skip IP addresses - they can't be resolved to SIDs
         if is_ipv4(target):
             continue
 
         # Strip domain suffix and normalize to uppercase
-        hostname = target.upper()
+        hostname = target.upper().rstrip("$")
         if "." in hostname:
             hostname = hostname.split(".")[0]
-        normalized_targets[hostname] = target
+        if hostname:
+            normalized_targets[hostname] = target
+
+    if not normalized_targets:
+        return {}
 
     # Step 1: Check BloodHound data first (instant lookups)
     bh_hits = 0
     if hv_loader and hasattr(hv_loader, "hv_computers") and hv_loader.hv_computers:
         hv_computers = hv_loader.hv_computers
-        for hostname, _original in normalized_targets.items():
-            sid = hv_computers.get(hostname)
+        for hostname in normalized_targets:
+            sid = hv_computers.get(f"{hostname}$") or hv_computers.get(hostname)
             if sid:
                 resolved[hostname] = sid
                 bh_hits += 1
-                # Cache the result
                 if cache:
-                    cache_key = f"name:{hostname}:{domain.upper() if domain else 'LOCAL'}"
-                    cache.set("computers", cache_key, sid)
+                    cache.set(
+                        NAME_TO_SID_CACHE_CATEGORY,
+                        build_name_cache_key(hostname, cache_domain, True),
+                        sid,
+                    )
 
         if bh_hits > 0:
             status(f"[SID Prefetch] {bh_hits} computer SIDs from BloodHound")
 
     # Step 2: Check cache for remaining
     cache_hits = 0
+    remaining: list[str] = []
     for hostname in normalized_targets:
         if hostname in resolved:
             continue
 
+        cached_sid = None
         if cache:
-            cache_key = f"name:{hostname}:{domain.upper() if domain else 'LOCAL'}"
-            cached_sid = cache.get("computers", cache_key)
-            if cached_sid:
-                resolved[hostname] = cached_sid
-                cache_hits += 1
-            else:
-                remaining.append(hostname)
+            cache_key = build_name_cache_key(hostname, cache_domain, True)
+            cached_sid = cache.get(NAME_TO_SID_CACHE_CATEGORY, cache_key)
+        if cached_sid:
+            resolved[hostname] = cached_sid
+            cache_hits += 1
         else:
             remaining.append(hostname)
 
     if cache_hits > 0:
         debug(f"Pre-fetch: {cache_hits} computer SIDs from cache")
 
-    # Step 3: Batch LDAP query for remaining (if credentials available)
-    # Use LDAP-specific credentials if provided, otherwise fall back to main credentials
-    from ..auth.context import effective_ldap_creds
-
-    effective_domain, effective_user, effective_password, effective_hashes = effective_ldap_creds(
-        domain, username, password, hashes, ldap_domain, ldap_user, ldap_password, ldap_hashes
-    )
-
-    # Only proceed with LDAP if we have valid credentials and a proper FQDN domain
+    # Step 3: Batch LDAP query for remaining (if credentials available).
+    # Use LDAP-specific credentials if provided, otherwise fall back to main credentials.
     # FQDN must have at least two non-empty parts (e.g., "domain.local", not just ".")
-    is_valid_fqdn = effective_domain and "." in effective_domain and len(effective_domain) > 2
-    if remaining and is_valid_fqdn and effective_user and (effective_password or effective_hashes):
+    auth_available = bool(
+        effective_password or effective_hashes or kerberos or aes_key
+    )
+    if (
+        remaining
+        and effective_domain
+        and "." in effective_domain
+        and len(effective_domain) > 2
+        and effective_user
+        and auth_available
+    ):
         debug(f"Pre-fetch: Querying LDAP for {len(remaining)} remaining computers")
-        for hostname in remaining:
-            sid = resolve_name_to_sid_via_ldap(
-                name=hostname,
-                domain=effective_domain,
-                is_computer=True,
-                dc_ip=dc_ip,
-                username=effective_user,
-                password=effective_password,
-                hashes=effective_hashes,
-                kerberos=kerberos,
-            )
-            if sid:
-                resolved[hostname] = sid
-                # Already cached by resolve_name_to_sid_via_ldap
+        batch_results = batch_resolve_computers_to_sid(
+            hostnames=remaining,
+            domain=effective_domain,
+            dc_ip=dc_ip,
+            username=effective_user,
+            password=effective_password,
+            hashes=effective_hashes,
+            kerberos=kerberos,
+            aes_key=aes_key,
+        )
+        resolved.update(batch_results)
 
-        ldap_resolved = len(resolved) - bh_hits - cache_hits
+        ldap_resolved = len(batch_results)
         if ldap_resolved > 0:
             status(f"[SID Prefetch] {ldap_resolved} computer SIDs from LDAP")
 

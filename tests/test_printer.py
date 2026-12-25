@@ -832,3 +832,44 @@ class TestGMSADetection:
         text = "\n".join(lines)
         assert "gMSA Hint" in text
         assert "LSA secrets" in text
+
+
+class TestFormatBlockAlreadyResolvedDisplay:
+    """runas_display lets callers skip a second SID resolution (even on failure)."""
+
+    @patch("taskhound.output.printer.format_runas_with_sid_resolution")
+    def test_uses_provided_display_without_resolving(self, mock_resolve):
+        failed_display = "S-1-5-21-1-2-3-1102 (SID - could not resolve)"
+
+        lines = format_block(
+            kind="TASK",
+            rel_path="Tasks\\MyTask",
+            runas="S-1-5-21-1-2-3-1102",
+            what="cmd.exe",
+            author="Admin",
+            date="2023-01-01",
+            resolved_runas=None,
+            runas_display=failed_display,
+        )
+
+        mock_resolve.assert_not_called()
+        text = "\n".join(lines)
+        assert f"RunAs              : {failed_display}" in text
+
+    @patch("taskhound.output.printer.format_runas_with_sid_resolution")
+    def test_concise_uses_provided_display_without_resolving(self, mock_resolve):
+        failed_display = "S-1-5-21-1-2-3-1102 (SID - could not resolve)"
+
+        lines = format_block(
+            kind="TASK",
+            rel_path="Tasks\\MyTask",
+            runas="S-1-5-21-1-2-3-1102",
+            what="cmd.exe",
+            author="Admin",
+            date="2023-01-01",
+            runas_display=failed_display,
+            concise=True,
+        )
+
+        mock_resolve.assert_not_called()
+        assert failed_display in lines[0]

@@ -7,37 +7,38 @@
 # This is horribly vibe-y but it works. Feel free to PR.
 
 import socket
-import string
 
 from impacket.smbconnection import SMBConnection
 
 from ..utils.helpers import is_ipv4
 
 
-def _parse_hashes(password: str):
-    # Parse a provided password or NTLM hash string.
+def _parse_hashes(value: str | None, *, is_hash: bool = False):
+    # Parse a cleartext password or an NTLM hash string.
+    #
+    # `is_hash` must be set explicitly by callers that know the value came
+    # from a hash source (e.g. `--hashes`). Cleartext passwords may contain
+    # `:` (e.g. `P@ss:word`) or be exactly 32 hex characters and must never
+    # be sniffed as hashes.
     #
     # Accepts:
     #   - None/empty -> (None, '', '')
-    #   - 'lm:nt' format -> (None, lm, nt)
-    #   - 32-hex NT-only -> (None, '', nt)
-    #   - cleartext -> (password, '', '')
+    #   - hash 'lm:nt' -> (None, lm, nt)
+    #   - hash 'nt' (32-hex or bare) -> (None, '', nt)
+    #   - cleartext -> (value, '', '')
     #
     # Returns a tuple suitable for passing into Impacket's login APIs.
-    if not password:
+    if not value:
         return None, "", ""
 
-    if ":" in password:
-        lm, nt = password.split(":", 1)
+    if not is_hash:
+        return value, "", ""
+
+    if ":" in value:
+        lm, nt = value.split(":", 1)
         return None, lm.strip(), nt.strip()
 
-    # If it's hex length 32, treat as NT hash
-    p = password.strip()
-    if len(p) == 32 and all(c in string.hexdigits for c in p):
-        return None, "", p
-
-    # Otherwise treat as cleartext password
-    return password, "", ""
+    return None, "", value.strip()
 
 
 def smb_connect(
@@ -49,16 +50,27 @@ def smb_connect(
     dc_ip: str | None = None,
     timeout: int = 60,
     aes_key: str | None = None,
+    hashes: str | None = None,
 ) -> SMBConnection:
     # Create and authenticate an SMBConnection to `target`.
     #
-    # This function prefers passing an explicit lm/nthash when provided and
-    # falls back to a cleartext password. For Kerberos mode we delegate to
-    # Impacket's kerberosLogin (which supports a KDC host if provided).
-    # If an AES key is provided, Kerberos authentication is used automatically.
+    # `password` is always treated as cleartext; `hashes` (LM:NT or NT-only)
+    # is passed explicitly so cleartext passwords are never sniffed as hashes.
+    # For Kerberos mode we delegate to Impacket's kerberosLogin (which supports
+    # a KDC host if provided). If an AES key is provided, Kerberos
+    # authentication is used automatically.
     # smb_connect is the one-shot form of the two-phase negotiate+login pair below.
     smb = smb_negotiate(target, timeout)
-    smb_login(smb, domain, username, password=password, kerberos=kerberos, dc_ip=dc_ip, aes_key=aes_key)
+    smb_login(
+        smb,
+        domain,
+        username,
+        password=password,
+        kerberos=kerberos,
+        dc_ip=dc_ip,
+        aes_key=aes_key,
+        hashes=hashes,
+    )
     return smb
 
 
@@ -92,6 +104,7 @@ def smb_login(
     kerberos: bool = False,
     dc_ip: str | None = None,
     aes_key: str | None = None,
+    hashes: str | None = None,
 ) -> None:
     """
     Authenticate an existing SMBConnection.
@@ -103,12 +116,16 @@ def smb_login(
         smb: Existing SMBConnection (after negotiate)
         domain: Domain name (use "." for local accounts like LAPS)
         username: Username to authenticate as
-        password: Password or NTLM hash
+        password: Cleartext password (never sniffed as a hash)
         kerberos: Use Kerberos authentication
         dc_ip: Domain controller IP (for Kerberos)
         aes_key: AES key for Kerberos authentication (128 or 256 bit)
+        hashes: NTLM hashes in "LM:NT" or NT-only format (optional)
     """
-    pwd, lmhash, nthash = _parse_hashes(password or "")
+    if hashes:
+        pwd, lmhash, nthash = _parse_hashes(hashes, is_hash=True)
+    else:
+        pwd, lmhash, nthash = _parse_hashes(password, is_hash=False)
 
     # AES key implies Kerberos authentication
     if kerberos or aes_key:
@@ -283,6 +300,7 @@ def _dns_ptr_lookup(ip: str, nameserver: str | None = None, use_tcp: bool = Fals
         # Try using dnspython if available (supports custom nameserver and TCP)
         if nameserver or use_tcp:
             try:
+                import dns.exception
                 import dns.resolver
                 import dns.reversename
 
@@ -307,7 +325,7 @@ def _dns_ptr_lookup(ip: str, nameserver: str | None = None, use_tcp: bool = Fals
             except ImportError:
                 # dnspython not available, fall through to socket method
                 pass
-            except (TimeoutError, OSError):
+            except (TimeoutError, OSError, ValueError, dns.exception.DNSException):
                 # DNS query failed, fall through to socket method
                 pass
 

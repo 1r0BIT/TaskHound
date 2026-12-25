@@ -12,12 +12,66 @@ import csv
 import json
 import os
 from collections.abc import Iterable
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Any
 
 from ..utils.date_parser import parse_iso_date, parse_timestamp
 from ..utils.helpers import sanitize_json_string
 from ..utils.logging import good, warn
+
+# Passwords older than this (relative to the scan time) are flagged OLD when no task date exists.
+PASSWORD_AGE_OLD_DAYS = 90
+
+
+def normalize_account(account: str | None, resolved_account: str | None = None) -> str:
+    """Normalize an account identifier to a lowercase bare sAMAccountName.
+
+    SIDs are replaced by ``resolved_account`` when available; without one the
+    lowercased SID is returned so SID-keyed lookups still work. ``DOMAIN\\user``
+    and ``user@domain`` UPNs are reduced to the bare ``user``.
+    """
+    if not account:
+        return ""
+    value = str(account).strip()
+    if not value:
+        return ""
+    if value.upper().startswith("S-1-5-"):
+        if not resolved_account:
+            return value.lower()
+        value = str(resolved_account).strip()
+    if "\\" in value:
+        value = value.split("\\", 1)[1]
+    if "@" in value:
+        value = value.split("@", 1)[0]
+    return value.strip().lower()
+
+
+def _analyze_password_age_now(
+    pwd_change_date: datetime | None,
+    now: datetime | None = None,
+) -> tuple[str, str]:
+    """Assess password age relative to the current scan time (no task date).
+
+    Returns ("OLD" | "INFO", explanation) or ("UNKNOWN", explanation) when the
+    password change date is unavailable.
+    """
+    if not pwd_change_date:
+        return "UNKNOWN", "Password change date not available"
+    ref = now or datetime.now(UTC)
+    if ref.tzinfo is None:
+        ref = ref.replace(tzinfo=UTC)
+    pwd_dt = pwd_change_date
+    if pwd_dt.tzinfo is None:
+        pwd_dt = pwd_dt.replace(tzinfo=UTC)
+    age_days = max((ref - pwd_dt).days, 0)
+    stamp = pwd_dt.strftime("%Y-%m-%d")
+    risk = "OLD" if age_days >= PASSWORD_AGE_OLD_DAYS else "INFO"
+    return risk, f"password last set {stamp} ({age_days} days ago)"
+
+
+def _normalize_row_keys(row: dict[str, Any]) -> dict[str, Any]:
+    """Return a copy of a data row with header/key names lowercased and stripped."""
+    return {str(key).strip().lower(): value for key, value in row.items() if key is not None}
 
 
 def _analyze_password_freshness(task_date: str | None, pwd_change_date: datetime | None) -> tuple[str, str]:
@@ -100,7 +154,7 @@ class HighValueLoader:
         return ok
 
     @staticmethod
-    def _has_fields(headers: Iterable[str]) -> bool:
+    def _has_fields(headers: Iterable[str] | None) -> bool:
         # Return True if headers contain the required fields.
         #
         # Header names are checked case-insensitively.
@@ -157,17 +211,49 @@ class HighValueLoader:
         # Process a single user record from JSON or CSV data.
         # Extracts required fields and preserves all BloodHound attributes.
         # Supports both traditional format and new "all_props" lazy query format.
+        # Headers are normalized once here so mixed-case CSV/JSON columns work.
+        normalized = _normalize_row_keys(row)
 
-        # Check if this is the new "all_props" format
-        if "all_props" in row:
-            return self._process_all_props_format(row)
+        # Check if this is the new "all_props" format (case-insensitive)
+        if "all_props" in normalized:
+            return self._process_all_props_format(normalized)
+        return self._process_traditional_format(normalized)
+
+    def _parse_group_fields(self, row: dict[str, Any]) -> tuple[list[str], list[str]]:
+        """Parse group SIDs and group display names from a normalized row.
+
+        ``groups`` and ``group_names`` are parsed independently. The legacy
+        fallback (human-readable names stored in ``groups``) applies only when
+        ``group_names`` is absent. For the all_props CSV layout, ``group_sids``
+        carries SIDs while ``groups`` may carry display names.
+        """
+        raw_group_sids = row.get("group_sids")
+        raw_groups = row.get("groups")
+        raw_group_names = row.get("group_names")
+
+        groups: list[str] = []
+        group_names: list[str] = []
+
+        if raw_group_sids not in (None, ""):
+            groups = self._parse_list_field(raw_group_sids)
+            group_names = self._parse_list_field(
+                raw_group_names if raw_group_names not in (None, "") else raw_groups
+            )
         else:
-            return self._process_traditional_format(row)
+            parsed_groups = self._parse_list_field(raw_groups)
+            group_names = self._parse_list_field(raw_group_names)
+            for item in parsed_groups:
+                if item.upper().startswith("S-1-5-"):
+                    groups.append(item)
+                elif not group_names:
+                    # Legacy fallback: names were placed in the `groups` field
+                    group_names.append(item)
+        return groups, group_names
 
     def _process_all_props_format(self, row: dict[str, Any]) -> bool:
         # Process the new lazy query format with "all_props" object
         # Returns False for invalid records (which will be skipped)
-        sam_raw = (row.get("SamAccountName") or "").strip().strip('"').lower()
+        sam_raw = str(row.get("samaccountname") or "").strip().strip('"').lower()
         all_props_raw = row.get("all_props", {})
 
         if not sam_raw or not all_props_raw:
@@ -183,31 +269,51 @@ class HighValueLoader:
                 # Use regex patterns to extract key information from the string
                 import re
 
-                # Extract objectid (SID) - this is critical
-                objectid_match = re.search(r'objectid[:\s]*["\']?([S-1-5-][^"\'}\s,]+)', all_props_str)
+                # Extract objectid (SID) - this is critical (keys may be quoted/mixed-case)
+                objectid_match = re.search(
+                    r"""['"]?objectid['"]?\s*[:=]\s*['"]?(S-1-5-[^"'}\s,]+)""",
+                    all_props_str,
+                    re.IGNORECASE,
+                )
                 if objectid_match:
                     all_props["objectid"] = objectid_match.group(1)
 
                 # Extract pwdlastset timestamp
-                pwd_match = re.search(r"pwdlastset[:\s]*([0-9.]+)", all_props_str)
+                pwd_match = re.search(
+                    r"""['"]?pwdlastset['"]?\s*[:=]\s*['"]?([0-9.]+)""",
+                    all_props_str,
+                    re.IGNORECASE,
+                )
                 if pwd_match:
                     all_props["pwdlastset"] = float(pwd_match.group(1))
 
                 # Extract lastlogon timestamp
-                logon_match = re.search(r"lastlogon[:\s]*([0-9.]+)", all_props_str)
+                logon_match = re.search(
+                    r"""['"]?lastlogon['"]?\s*[:=]\s*['"]?([0-9.]+)""",
+                    all_props_str,
+                    re.IGNORECASE,
+                )
                 if logon_match:
                     all_props["lastlogon"] = float(logon_match.group(1))
 
                 # Extract common boolean fields
                 for field in ["highvalue", "enabled", "admincount", "sensitive", "pwdneverexpires"]:
-                    field_match = re.search(rf"{field}[:\s]*(\w+)", all_props_str)
+                    field_match = re.search(
+                        rf"""['"]?{field}['"]?\s*[:=]\s*['"]?(\w+)""",
+                        all_props_str,
+                        re.IGNORECASE,
+                    )
                     if field_match:
                         value_str = field_match.group(1).lower()
                         all_props[field] = value_str in ("true", "yes", "1")
 
                 # Extract string fields (name, domain, description, etc.)
                 for field in ["name", "domain", "description", "distinguishedname", "samaccountname"]:
-                    field_match = re.search(rf'{field}[:\s]*["\']([^"\']+)["\']', all_props_str)
+                    field_match = re.search(
+                        rf"""['"]?{field}['"]?\s*[:=]\s*['"]([^'"]+)['"]""",
+                        all_props_str,
+                        re.IGNORECASE,
+                    )
                     if field_match:
                         all_props[field] = field_match.group(1)
 
@@ -218,23 +324,26 @@ class HighValueLoader:
             except (TypeError, AttributeError, re.error):
                 # If regex parsing fails completely, skip this record
                 return False
+        elif isinstance(all_props_raw, dict):
+            all_props = _normalize_row_keys(all_props_raw)
         else:
-            all_props = all_props_raw
+            return False
 
         # Extract SID from all_props
-        sid_raw = (all_props.get("objectid") or "").strip().strip('"')
+        sid_raw = str(all_props.get("objectid") or "").strip().strip('"')
         if not sid_raw:
             return False
 
-        # Normalize sam (handle DOMAIN\user format)
-        sam = sam_raw.split("\\", 1)[1] if "\\" in sam_raw else sam_raw
+        # Normalize sam (handle DOMAIN\user or UPN format)
+        sam = normalize_account(sam_raw)
+        if not sam:
+            return False
 
         sid = sid_raw.upper()
 
         # Process group information from the separate fields
         # Use helper to parse potential JSON arrays or lists
-        group_names = self._parse_list_field(row.get("groups"))
-        groups = self._parse_list_field(row.get("group_sids"))
+        groups, group_names = self._parse_group_fields(row)
 
         # Create user data starting with all_props and add our additional fields
         user_data = dict(all_props)  # Copy all BloodHound properties
@@ -255,37 +364,27 @@ class HighValueLoader:
         return True
 
     def _process_traditional_format(self, row: dict[str, Any]) -> bool:
-        # Process traditional format (existing logic)
+        # Process traditional format (existing logic). Row keys are already normalized.
 
         # Extract required fields with fallback names
-        sam_raw = (row.get("SamAccountName") or row.get("samaccountname") or "").strip().strip('"').lower()
-        sid_raw = (row.get("sid") or row.get("objectid") or "").strip().strip('"')
+        sam_raw = str(row.get("samaccountname") or "").strip().strip('"')
+        sid_raw = str(row.get("sid") or row.get("objectid") or "").strip().strip('"')
 
         if not sam_raw or not sid_raw:
             return False
 
-        # Normalize sam (handle DOMAIN\user format)
-        sam = sam_raw.split("\\", 1)[1] if "\\" in sam_raw else sam_raw
+        # Normalize sam (handle DOMAIN\user or UPN format)
+        sam = normalize_account(sam_raw)
+        if not sam:
+            return False
 
         sid = sid_raw.upper()
 
-        # Process group information
-        groups = []
-        group_names = []
-
-        # Handle group_names field (preferred for human-readable names)
-        raw_data = row.get("group_names") or row.get("groups")
-        parsed_list = self._parse_list_field(raw_data)
-
-        if parsed_list:
-            # Heuristic: check if first item looks like a SID
-            if parsed_list[0].upper().startswith("S-1-5-"):
-                groups = parsed_list
-            else:
-                group_names = parsed_list
+        # Process group information: groups (SIDs) and group_names independently
+        groups, group_names = self._parse_group_fields(row)
 
         # Create user data with core fields
-        user_data = {
+        user_data: dict[str, Any] = {
             "sid": sid,
             "groups": groups,
             "group_names": group_names,
@@ -294,7 +393,16 @@ class HighValueLoader:
         }
 
         # Preserve ALL additional BloodHound attributes for future extensibility
-        excluded_keys = {"samaccountname", "sid", "objectid", "groups", "group_names", "pwdlastset", "lastlogon"}
+        excluded_keys = {
+            "samaccountname",
+            "sid",
+            "objectid",
+            "groups",
+            "group_names",
+            "group_sids",
+            "pwdlastset",
+            "lastlogon",
+        }
         for key, value in row.items():
             if key.lower() not in excluded_keys:
                 # Store additional attributes (enabled, admincount, dontreqpreauth, etc.)
@@ -397,7 +505,7 @@ class HighValueLoader:
                 continue
 
             # Build user data structure compatible with existing code
-            user_data = {
+            user_data: dict[str, Any] = {
                 "sid": object_id.upper(),
                 "groups": [],  # Will be populated from edges
                 "group_names": [],  # Will be populated from edges
@@ -530,8 +638,7 @@ class HighValueLoader:
         if val.upper().startswith("S-1-5-"):
             user_data = self.hv_sids.get(val.upper())
         else:
-            sam = val.split("\\", 1)[1].lower() if "\\" in val else val.lower()
-            user_data = self.hv_users.get(sam)
+            user_data = self.hv_users.get(normalize_account(val))
 
         if not user_data:
             return None
@@ -563,11 +670,8 @@ class HighValueLoader:
         if "\\" not in val and "@" not in val:
             return False
         # NETBIOS\sam or UPN user@domain
-        if "\\" in val:
-            sam = val.split("\\", 1)[1].lower()
-        else:
-            sam = val.split("@", 1)[0].lower()
-        return sam in self.hv_users
+        sam = normalize_account(val)
+        return bool(sam) and sam in self.hv_users
 
     def check_highvalue_bare(self, sam: str) -> bool:
         r"""Match a BARE sAMAccountName directly against high-value domain data.
@@ -578,7 +682,7 @@ class HighValueLoader:
         """
         if not sam:
             return False
-        return sam.strip().lower() in self.hv_users
+        return normalize_account(sam) in self.hv_users
 
     def check_tier0(self, runas: str) -> tuple[bool, list[str]]:
         # Return (True, reasons) if the given RunAs value belongs to Tier 0 groups.
@@ -603,12 +707,10 @@ class HighValueLoader:
             pass
         elif "\\" in val:
             # NETBIOS\sam
-            sam = val.split("\\", 1)[1].lower()
-            user_data = self.hv_users.get(sam)
+            user_data = self.hv_users.get(normalize_account(val))
         else:
             # UPN format: user@domain
-            sam = val.split("@", 1)[0].lower()
-            user_data = self.hv_users.get(sam)
+            user_data = self.hv_users.get(normalize_account(val))
 
         return self._tier0_from_user_data(user_data)
 
@@ -621,7 +723,7 @@ class HighValueLoader:
         """
         if not sam:
             return False, []
-        return self._tier0_from_user_data(self.hv_users.get(sam.strip().lower()))
+        return self._tier0_from_user_data(self.hv_users.get(normalize_account(sam)))
 
     def _tier0_from_user_data(self, user_data: dict | None) -> tuple[bool, list[str]]:
         """Compute (is_tier0, reasons) from a resolved BloodHound user record.
@@ -689,7 +791,7 @@ class HighValueLoader:
         # This fixes false positives from historical AdminSDHolder protection
         return len(tier0_reasons) > 0, tier0_reasons
 
-    def analyze_password_age(self, runas: str, task_date: str) -> tuple[str, str]:
+    def analyze_password_age(self, runas: str, task_date: str | None) -> tuple[str, str]:
         # Simple boolean password analysis for DPAPI dump viability.
         # Returns (status, explanation) tuple.
         #
@@ -712,8 +814,7 @@ class HighValueLoader:
         if val.upper().startswith("S-1-5-"):
             user_data = self.hv_sids.get(val.upper())  # Convert to uppercase for consistent lookup
         else:
-            sam = val.split("\\", 1)[1].lower() if "\\" in val else val.lower()
-            user_data = self.hv_users.get(sam)
+            user_data = self.hv_users.get(normalize_account(val))
 
         if not user_data:
             return "UNKNOWN", "User not found in BloodHound data"
@@ -723,3 +824,27 @@ class HighValueLoader:
             return "UNKNOWN", "Password change date not available in BloodHound data"
 
         return _analyze_password_freshness(task_date, pwd_change_date)
+
+    def analyze_password_age_now(self, runas: str, now: datetime | None = None) -> tuple[str, str]:
+        """Date-independent password analysis against the current scan time.
+
+        Used for services, which have no task creation date. Returns
+        ("OLD" | "INFO", explanation) or ("UNKNOWN", explanation).
+        """
+        if not runas:
+            return "UNKNOWN", "Insufficient data for password age analysis"
+
+        val = runas.strip()
+        if val.upper().startswith("S-1-5-"):
+            user_data = self.hv_sids.get(val.upper())
+        else:
+            user_data = self.hv_users.get(normalize_account(val))
+
+        if not user_data:
+            return "UNKNOWN", "User not found in BloodHound data"
+
+        pwd_change_date = user_data.get("pwdlastset")
+        if not pwd_change_date:
+            return "UNKNOWN", "Password change date not available in BloodHound data"
+
+        return _analyze_password_age_now(pwd_change_date, now)

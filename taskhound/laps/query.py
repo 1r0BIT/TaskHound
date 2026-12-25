@@ -1,5 +1,6 @@
 # LAPS LDAP Query Functions
 import contextlib
+from typing import Any
 
 from impacket.ldap import ldapasn1 as ldapasn1_impacket
 
@@ -34,6 +35,7 @@ def get_laps_passwords(
     use_cache: bool = True,
     nameserver: str | None = None,
     use_tcp: bool = False,
+    aes_key: str | None = None,
 ) -> LAPSCache:
     """
     Get LAPS passwords, checking persistent cache first.
@@ -56,6 +58,9 @@ def get_laps_passwords(
         laps_user_override: Override username for all LAPS credentials
         dc_host: DC hostname for Kerberos SPN (optional, auto-resolved if not provided)
         use_cache: Whether to check persistent cache first (default: True)
+        nameserver: DNS server for lookups
+        use_tcp: Force DNS queries over TCP
+        aes_key: AES key for Kerberos authentication (optional)
 
     Returns:
         LAPSCache populated with discovered credentials
@@ -87,6 +92,7 @@ def get_laps_passwords(
         save_to_cache=use_cache,
         nameserver=nameserver,
         use_tcp=use_tcp,
+        aes_key=aes_key,
     )
 
 
@@ -103,6 +109,7 @@ def query_laps_passwords(
     decrypt_encrypted: bool = True,
     nameserver: str | None = None,
     use_tcp: bool = False,
+    aes_key: str | None = None,
 ) -> LAPSCache:
     """
     Query all LAPS passwords from Active Directory.
@@ -121,6 +128,9 @@ def query_laps_passwords(
         dc_host: DC hostname for Kerberos SPN (optional, auto-resolved if not provided)
         save_to_cache: Whether to save results to persistent cache (default: True)
         decrypt_encrypted: Whether to decrypt msLAPS-EncryptedPassword (default: True)
+        nameserver: DNS server for lookups
+        use_tcp: Force DNS queries over TCP
+        aes_key: AES key for Kerberos authentication (optional)
 
     Returns:
         LAPSCache populated with discovered credentials
@@ -142,6 +152,7 @@ def query_laps_passwords(
             password=password,
             hashes=hashes,
             kerberos=kerberos,
+            aes_key=aes_key,
             dc_host=dc_host,
             nameserver=nameserver,
             use_tcp=use_tcp,
@@ -182,6 +193,7 @@ def query_laps_passwords(
             password=password,
             hashes=hashes,
             kerberos=kerberos,
+            aes_key=aes_key,
             kdc_host=dc_host,
             dns_server=dc_ip,
         )
@@ -207,7 +219,7 @@ def query_laps_passwords(
             try:
                 cred = _parse_ldap_entry(entry, laps_user_override, decrypt_ctx)
                 if cred:
-                    cache.add(cred)
+                    cache.add(cred, persist=save_to_cache)
                     debug(f"LAPS: Found {cred.laps_type} password for {cred.computer_name}")
                     # Count successfully decrypted Windows LAPS (encrypted type but now decrypted)
                     if cred.laps_type == "mslaps-encrypted" and not cred.encrypted:
@@ -249,6 +261,20 @@ def query_laps_passwords(
 # =============================================================================
 
 
+def _attribute_bytes(value: Any) -> bytes:
+    """Return the raw octets of an LDAP attribute value without decoding it."""
+    if isinstance(value, bytes):
+        return value
+    if isinstance(value, bytearray):
+        return bytes(value)
+    if isinstance(value, str):
+        return value.encode("utf-8")
+    try:
+        return bytes(value)
+    except (TypeError, ValueError):
+        return str(value).encode("utf-8")
+
+
 def _parse_ldap_entry(
     entry: ldapasn1_impacket.SearchResultEntry,
     laps_user_override: str | None,
@@ -268,17 +294,23 @@ def _parse_ldap_entry(
     from .decryption import decrypt_laps_password
     from .exceptions import LAPSError
 
-    # Extract attributes from entry
-    attrs = {}
-    raw_attrs = {}  # Keep raw bytes for binary attributes
+    # Extract attributes from entry. Binary values (e.g. msLAPS-EncryptedPassword)
+    # must stay as raw bytes: str() raises UnicodeDecodeError on non-UTF-8 data.
+    attrs: dict[str, str] = {}
+    raw_attrs: dict[str, bytes] = {}
     for attr in entry["attributes"]:
-        attr_type = str(attr["type"])
+        attr_type = str(attr["type"]).lower()
         values = attr["vals"]
-        if values:
-            # Get first value (LAPS attributes are single-valued)
-            attrs[attr_type.lower()] = str(values[0])
-            # Also keep raw bytes for binary attributes
-            raw_attrs[attr_type.lower()] = bytes(values[0])
+        if not values:
+            continue
+        # Get first value (LAPS attributes are single-valued)
+        raw_value = _attribute_bytes(values[0])
+        raw_attrs[attr_type] = raw_value
+        try:
+            attrs[attr_type] = raw_value.decode("utf-8")
+        except UnicodeDecodeError:
+            # Keep binary attributes available only through raw_attrs.
+            pass
 
     # Get computer name (required)
     computer_name = attrs.get("samaccountname")

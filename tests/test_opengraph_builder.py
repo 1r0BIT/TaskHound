@@ -9,6 +9,7 @@ from taskhound.opengraph.builder import (
     _create_principal_id,
     _create_task_node,
     _create_task_object_id,
+    resolve_object_ids_chunked,
 )
 
 
@@ -594,3 +595,45 @@ class TestCreatePrincipalIdWithConnector:
         result = _create_principal_id("admin@other.lab", "DOMAIN.LAB", task, bh_connector=mock_connector)
 
         assert result == "ADMIN@OTHER.LAB"
+
+
+class TestLdapFallbackForwarding:
+    """LDAP fallback must forward Kerberos/AES-key auth from ldap_config."""
+
+    def test_aes_key_and_kerberos_forwarded_to_ldap_resolver(self):
+        bh_connector = MagicMock()
+        bh_connector.run_cypher_query.return_value = {"data": {"nodes": {}}}
+        ldap_config = {
+            "domain": "corp.local",
+            "dc_ip": "10.0.0.1",
+            "username": "ldapuser",
+            "hashes": "aabbccdd",
+            "kerberos": True,
+            "aes_key": "ab" * 16,
+        }
+
+        with patch(
+            "taskhound.opengraph.builder.resolve_name_to_sid_via_ldap",
+            return_value="S-1-5-21-1-2-3-1000",
+        ) as resolve:
+            computer_map, user_map = resolve_object_ids_chunked(
+                {"AESKEY-TEST-DC.CORP.LOCAL"},
+                {"AESKEY-TEST-ADMIN@CORP.LOCAL"},
+                bh_connector,
+                ldap_config=ldap_config,
+            )
+
+        assert computer_map["AESKEY-TEST-DC.CORP.LOCAL"] == (
+            "",
+            "S-1-5-21-1-2-3-1000",
+            "AESKEY-TEST-DC.CORP.LOCAL",
+        )
+        assert user_map["AESKEY-TEST-ADMIN@CORP.LOCAL"] == (
+            "",
+            "S-1-5-21-1-2-3-1000",
+            "AESKEY-TEST-ADMIN@CORP.LOCAL",
+        )
+        assert resolve.call_count == 2
+        for call in resolve.call_args_list:
+            assert call.kwargs["kerberos"] is True
+            assert call.kwargs["aes_key"] == "ab" * 16

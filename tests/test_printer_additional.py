@@ -6,6 +6,7 @@ from unittest.mock import patch
 from taskhound.output.printer import (
     _check_gmsa_account,
     format_block,
+    format_service_block,
     format_trigger_info,
 )
 
@@ -181,3 +182,60 @@ class TestFormatBlockCredValidationDetails:
         text = "\n".join(lines)
         assert "Return Code        : 0x00041303" in text
         assert "Task not yet run" in text  # Updated to match new TASK_SCHEDULER_CODES
+
+
+class TestFormatServiceBlock:
+    """Service block rendering uses start_name directly (no resolved_runas relay)."""
+
+    @patch("taskhound.output.printer.print_service_table")
+    def test_sid_start_name_is_rendered_as_is(self, mock_print):
+        lines = format_service_block(
+            kind="TIER-0",
+            service_name="MSSQLSERVER",
+            display_name="SQL Server",
+            start_name="S-1-5-21-123-456-789-1001",
+            binary_path="C:\\SQL\\sqlservr.exe",
+            start_type="Auto",
+            state="Running",
+            is_gmsa=True,
+            hostname="dc01.corp.local",
+            reason="Domain Admins",
+            password_analysis="BAD (old password)",
+            decrypted_password="P@ssw0rd!",
+            credential_guard=True,
+        )
+
+        assert lines == [
+            "\n[TIER-0 SERVICE] dc01.corp.local - MSSQLSERVER "
+            "(Run As: S-1-5-21-123-456-789-1001 [gMSA])"
+        ]
+        mock_print.assert_called_once()
+        args = mock_print.call_args.args
+        assert args[0] == "TIER-0"
+        assert args[1] == "MSSQLSERVER"
+        rows = dict(args[2])
+        assert rows["Display Name"] == "SQL Server"
+        assert rows["Run As"] == "S-1-5-21-123-456-789-1001 \\[gMSA]"
+        assert rows["Binary Path"] == "C:\\SQL\\sqlservr.exe"
+        assert rows["Start Type"] == "Auto"
+        assert rows["State"] == "Running"
+        assert rows["Reason"] == "Domain Admins"
+        assert rows["Pwd Analysis"] == "BAD (old password)"
+        assert rows["Decrypted Pwd"] == "P@ssw0rd!"
+        assert rows["Cred Guard"] == "DETECTED - stored password unavailable offline"
+        assert mock_print.call_args.kwargs == {"hostname": "dc01.corp.local"}
+
+    @patch("taskhound.output.printer.print_service_table")
+    def test_non_gmsa_account_keeps_plain_start_name(self, mock_print):
+        lines = format_service_block(
+            kind="PRIV",
+            service_name="AppPool",
+            start_name="CORP\\svc_web",
+            hostname="web01.corp.local",
+        )
+
+        assert lines == [
+            "\n[PRIV SERVICE] web01.corp.local - AppPool (Run As: CORP\\svc_web)"
+        ]
+        rows = dict(mock_print.call_args.args[2])
+        assert rows == {"Run As": "CORP\\svc_web"}

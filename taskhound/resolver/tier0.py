@@ -8,7 +8,11 @@ from impacket.ldap import ldapasn1 as ldapasn1_impacket
 
 from ..utils.cache_manager import get_cache
 from ..utils.helpers import domain_to_base_dn
-from ..utils.ldap import LDAPConnectionError, get_ldap_connection
+from ..utils.ldap import (
+    LDAPConnectionError,
+    get_ldap_connection,
+    invalidate_ldap_connections,
+)
 from ..utils.logging import debug
 from .constants import binary_to_sid
 
@@ -99,6 +103,7 @@ def fetch_tier0_members(
             hashes=hashes,
             kerberos=kerberos,
             aes_key=aes_key,
+            use_cache=True,
         )
     except LDAPConnectionError as e:
         debug(f"LDAP connection failed for Tier-0 pre-flight: {e}")
@@ -217,6 +222,7 @@ def fetch_tier0_members(
 
             except Exception as e:
                 debug(f"Tier-0 pre-flight: Failed to query members of {group_name}: {e}")
+                invalidate_ldap_connections("ldap")
                 continue
 
         # Step 4: Also check for privileged accounts by RID (e.g., Administrator RID 500)
@@ -247,6 +253,7 @@ def fetch_tier0_members(
                                         debug(f"Tier-0 pre-flight: Found {account_name} account: {username}")
             except Exception as e:
                 debug(f"Tier-0 pre-flight: Failed to query {account_name}: {e}")
+                invalidate_ldap_connections("ldap")
 
         # Build final cache
         for username, groups in member_groups.items():
@@ -262,39 +269,5 @@ def fetch_tier0_members(
 
     except Exception as e:
         debug(f"Tier-0 pre-flight failed: {e}")
+        invalidate_ldap_connections("ldap")
         return tier0_cache
-
-
-def check_tier0_membership(
-    username: str,
-    tier0_cache: Tier0Cache,
-) -> tuple[bool, list[str]]:
-    """
-    Check if a user is Tier-0 using pre-fetched cache.
-
-    This is the fast lookup function to use after fetch_tier0_members().
-
-    Args:
-        username: Username to check (can be DOMAIN\\user or just user)
-        tier0_cache: Pre-fetched Tier0Cache from fetch_tier0_members()
-
-    Returns:
-        Tuple of (is_tier0, list_of_matching_groups)
-    """
-    if not username or not tier0_cache:
-        return False, []
-
-    # Normalize username - extract just the username part
-    if "\\" in username:
-        username = username.split("\\")[-1]
-    elif "@" in username:
-        username = username.split("@")[0]
-
-    username_lower = username.lower()
-
-    # Skip well-known system accounts
-    if username_lower in ("system", "local service", "network service"):
-        return False, []
-
-    # Simple lookup
-    return tier0_cache.get(username_lower, (False, []))

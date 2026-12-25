@@ -8,7 +8,6 @@ from taskhound.lsa.extractor import (
     ServiceCredential,
     _parse_gmsa_ntlm_from_lsa,
     extract_lsa_secrets,
-    extract_service_credentials,
 )
 from taskhound.models.service import ServiceRow
 
@@ -32,7 +31,6 @@ class TestLSAExtractionResult:
         assert result.service_credentials == []
         assert result.dpapi_userkey is None
         assert result.dpapi_machinekey is None
-        assert result.raw_secrets == []
 
 
 class TestExtractLsaSecrets:
@@ -71,7 +69,8 @@ class TestExtractLsaSecrets:
         mock_remote.enableRegistry.assert_called_once()
         mock_remote.getBootKey.assert_called_once()
         mock_remote.finish.assert_called_once()
-        mock_lsa.finish.assert_called_once()
+        # LSASecrets has no finish() API; never call it
+        mock_lsa.finish.assert_not_called()
 
         # Service credentials captured
         assert len(result.service_credentials) >= 1
@@ -123,28 +122,14 @@ class TestExtractLsaSecrets:
 
     @patch("impacket.examples.regsecrets.LSASecrets")
     @patch("impacket.examples.regsecrets.RemoteOperations")
-    def test_cleanup_on_error(self, mock_remote_cls, mock_lsa_cls):
-        """Verify cleanup happens even on extraction error."""
-        smb = MagicMock()
-        mock_remote = MagicMock()
-        mock_remote_cls.return_value = mock_remote
-        mock_remote.getBootKey.side_effect = Exception("boot key failed")
-
-        extract_lsa_secrets(smb, "host1")
-
-        mock_remote.finish.assert_called_once()
-
-
-class TestExtractServiceCredentialsLegacy:
-    """Test the legacy wrapper function."""
-
-    @patch("impacket.examples.regsecrets.LSASecrets")
-    @patch("impacket.examples.regsecrets.RemoteOperations")
-    def test_returns_credentials_list(self, mock_remote_cls, mock_lsa_cls):
+    def test_service_matching_ignores_unknown_user_and_matches_once(self, mock_remote_cls, mock_lsa_cls):
+        """(Unknown User) and one captured secret must not be attached to multiple services."""
         smb = MagicMock()
         mock_remote = MagicMock()
         mock_remote_cls.return_value = mock_remote
         mock_remote.getBootKey.return_value = b"\x00" * 16
+        # Both services report the same account, but only one matching secret exists.
+        mock_remote.getServiceAccount.side_effect = lambda name: "CORP\\websvc"
 
         mock_lsa = MagicMock()
         captured_callback = None
@@ -155,10 +140,65 @@ class TestExtractServiceCredentialsLegacy:
             return mock_lsa
 
         mock_lsa_cls.side_effect = capture_init
-        mock_lsa.dumpSecrets.side_effect = lambda: captured_callback("LSA", "user:pass") if captured_callback else None
 
-        result = extract_service_credentials(smb, "host1")
-        assert isinstance(result, list)
+        def fake_dump():
+            if captured_callback:
+                captured_callback("LSA", "(Unknown User):UnknownPass!")
+                captured_callback("LSA", "CORP\\websvc:WebPass!")
+
+        mock_lsa.dumpSecrets.side_effect = fake_dump
+
+        result = extract_lsa_secrets(smb, "host1", service_names={"svcA", "svcB"})
+
+        matched = [cred for cred in result.service_credentials if cred.service_name]
+        assert len(matched) == 1
+        assert matched[0].service_name == "svcA"
+        assert matched[0].account == "CORP\\websvc"
+        assert matched[0].password == "WebPass!"
+        assert all(cred.password != "UnknownPass!" for cred in matched)
+
+    @patch("impacket.examples.regsecrets.LSASecrets")
+    @patch("impacket.examples.regsecrets.RemoteOperations")
+    def test_unknown_user_never_matches_a_service(self, mock_remote_cls, mock_lsa_cls):
+        """A service reporting (Unknown User) must not consume an unknown credential."""
+        smb = MagicMock()
+        mock_remote = MagicMock()
+        mock_remote_cls.return_value = mock_remote
+        mock_remote.getBootKey.return_value = b"\x00" * 16
+        mock_remote.getServiceAccount.return_value = "(Unknown User)"
+
+        mock_lsa = MagicMock()
+        captured_callback = None
+
+        def capture_init(*args, **kwargs):
+            nonlocal captured_callback
+            captured_callback = kwargs.get("perSecretCallback")
+            return mock_lsa
+
+        mock_lsa_cls.side_effect = capture_init
+
+        def fake_dump():
+            if captured_callback:
+                captured_callback("LSA", "(Unknown User):UnknownPass!")
+
+        mock_lsa.dumpSecrets.side_effect = fake_dump
+
+        result = extract_lsa_secrets(smb, "host1", service_names={"svcA"})
+
+        assert all(cred.service_name == "" for cred in result.service_credentials)
+
+    @patch("impacket.examples.regsecrets.LSASecrets")
+    @patch("impacket.examples.regsecrets.RemoteOperations")
+    def test_cleanup_on_error(self, mock_remote_cls, mock_lsa_cls):
+        """Verify cleanup happens even on extraction error."""
+        smb = MagicMock()
+        mock_remote = MagicMock()
+        mock_remote_cls.return_value = mock_remote
+        mock_remote.getBootKey.side_effect = Exception("boot key failed")
+
+        extract_lsa_secrets(smb, "host1")
+
+        mock_remote.finish.assert_called_once()
 
 
 class TestMapLsaCredsToServiceRows:

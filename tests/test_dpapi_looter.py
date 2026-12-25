@@ -204,7 +204,7 @@ class TestCredentialAssociation:
         looter.tasks = {
             "BackupTask": {
                 "name": "BackupTask",
-                "userid": "serviceaccount",
+                "runas": "serviceaccount",
                 "xml": "",
                 "task_info": {}
             }
@@ -227,7 +227,7 @@ class TestCredentialAssociation:
         looter.tasks = {
             "BackupTask": {
                 "name": "BackupTask",
-                "userid": "serviceaccount",
+                "runas": "serviceaccount",
                 "xml": "",
                 "task_info": {}
             }
@@ -250,7 +250,7 @@ class TestCredentialAssociation:
         looter.tasks = {
             "BackupTask": {
                 "name": "BackupTask",
-                "userid": "differentuser",
+                "runas": "differentuser",
                 "xml": "",
                 "task_info": {}
             }
@@ -274,7 +274,7 @@ class TestCredentialAssociation:
         looter.tasks = {
             "BackupTask": {
                 "name": "BackupTask",
-                "userid": "serviceaccount",
+                "runas": "serviceaccount",
                 "xml": "",
                 "task_info": {}
             }
@@ -298,7 +298,7 @@ class TestCredentialAssociation:
         looter.tasks = {
             "BackupTask": {
                 "name": "BackupTask",
-                "userid": "serviceaccount",  # lowercase
+                "runas": "serviceaccount",  # lowercase
                 "xml": "",
                 "task_info": {}
             }
@@ -314,6 +314,148 @@ class TestCredentialAssociation:
 
         looter._associate_credentials_with_tasks()
         assert looter.credentials[0].task_name == "BackupTask"
+
+    def test_enumerate_tasks_uses_runas_and_crawls_nested_folders(self):
+        """Real task XML is parsed with runas and nested task folders are crawled."""
+        smb = MagicMock()
+
+        def entry(name: str, is_dir: bool = False):
+            item = MagicMock()
+            item.get_longname.return_value = name
+            item.is_directory.return_value = is_dir
+            return item
+
+        def task_xml(user: str, encoding: str = "utf-16") -> bytes:
+            return (
+                '<?xml version="1.0" encoding="UTF-16"?>'
+                '<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">'
+                f'<Principals><Principal id="Author"><UserId>{user}</UserId>'
+                "<LogonType>Password</LogonType></Principal></Principals></Task>"
+            ).encode(encoding)
+
+        root = "\\Windows\\System32\\Tasks"
+        listings = {
+            root + "\\*": [
+                entry("."),
+                entry(".."),
+                entry("BackupTask"),
+                entry("Folder", True),
+                entry("Microsoft", True),
+            ],
+            root + "\\Folder\\*": [entry("NestedTask")],
+        }
+        files = {
+            root + "\\BackupTask": task_xml("CORP\\svc_backup"),
+            root + "\\Folder\\NestedTask": task_xml("CORP\\svc_nested", "utf-16-le"),
+        }
+        smb.listPath.side_effect = lambda share, path: listings[path]
+        smb.getFile.side_effect = lambda share, path, callback: callback(files[path])
+
+        looter = CredentialLooter.__new__(CredentialLooter)
+        looter.smb_conn = smb
+        looter.tasks = {}
+        looter.credentials = [
+            ScheduledTaskCredential(
+                task_name="",
+                blob_path="blob1",
+                username="CORP\\svc_nested",
+                password="pass",
+            ),
+            ScheduledTaskCredential(
+                task_name="",
+                blob_path="blob2",
+                username="corp\\svc_backup",
+                password="pass",
+            ),
+        ]
+
+        looter._enumerate_tasks()
+
+        assert set(looter.tasks) == {"BackupTask", "Folder\\NestedTask"}
+        assert looter.tasks["BackupTask"]["runas"] == "corp\\svc_backup"
+        assert looter.tasks["Folder\\NestedTask"]["runas"] == "corp\\svc_nested"
+        assert looter.tasks["BackupTask"]["task_info"]["logon_type"] == "Password"
+
+        looter._associate_credentials_with_tasks()
+
+        assert looter.credentials[0].task_name == "Folder\\NestedTask"
+        assert looter.credentials[1].task_name == "BackupTask"
+
+    def test_guid_match_wins_over_username_match(self):
+        """The credential target GUID selects the exact task when names collide."""
+        looter = CredentialLooter.__new__(CredentialLooter)
+        looter.tasks = {
+            "OtherTask": {
+                "name": "OtherTask",
+                "runas": "corp\\svc",
+                "xml": "",
+                "task_info": {},
+            },
+            "{aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee}": {
+                "name": "{aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee}",
+                "runas": "corp\\svc",
+                "xml": "",
+                "task_info": {},
+            },
+        }
+        looter.credentials = [
+            ScheduledTaskCredential(
+                task_name="",
+                blob_path="blob",
+                username="CORP\\svc",
+                password="pass",
+                target="Domain:batch=TaskScheduler:Task:{AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE}",
+            )
+        ]
+
+        looter._associate_credentials_with_tasks()
+
+        assert looter.credentials[0].task_name == "{aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee}"
+
+    def test_tasks_sharing_an_account_are_assigned_one_to_one(self):
+        """Without a GUID match, each credential claims a different matching task."""
+        looter = CredentialLooter.__new__(CredentialLooter)
+        looter.tasks = {
+            "TaskA": {"name": "TaskA", "runas": "corp\\svc", "xml": "", "task_info": {}},
+            "TaskB": {"name": "TaskB", "runas": "corp\\svc", "xml": "", "task_info": {}},
+        }
+        looter.credentials = [
+            ScheduledTaskCredential(task_name="", blob_path="b1", username="CORP\\svc", password="p1"),
+            ScheduledTaskCredential(task_name="", blob_path="b2", username="corp\\svc", password="p2"),
+        ]
+
+        looter._associate_credentials_with_tasks()
+
+        assigned = {cred.task_name for cred in looter.credentials}
+        assert assigned == {"TaskA", "TaskB"}
+
+    def test_enumerate_tasks_reuses_prefetched_payloads(self):
+        """Pre-fetched crawl payloads avoid a second Tasks share crawl."""
+        xml_bytes = (
+            '<?xml version="1.0" encoding="UTF-16"?>'
+            '<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">'
+            '<Principals><Principal id="Author"><UserId>CORP\\svc_backup</UserId>'
+            "<LogonType>Password</LogonType></Principal></Principals></Task>"
+        ).encode("utf-16")
+        looter = CredentialLooter.__new__(CredentialLooter)
+        looter.smb_conn = MagicMock()
+        looter.tasks = {}
+
+        with patch("taskhound.dpapi.looter.crawl_tasks") as mock_crawl:
+            looter._enumerate_tasks([("Windows\\System32\\Tasks\\BackupTask", xml_bytes)])
+
+        mock_crawl.assert_not_called()
+        assert looter.tasks["BackupTask"]["runas"] == "corp\\svc_backup"
+
+    def test_loot_credentials_forwards_task_files(self):
+        smb = MagicMock()
+        payloads = [("Windows\\System32\\Tasks\\BackupTask", b"xml")]
+        with patch("taskhound.dpapi.looter.CredentialLooter") as mock_looter_cls:
+            mock_looter_cls.return_value.loot_all_credentials.return_value = []
+            result = loot_credentials(smb, "00" * 20, task_files=payloads)
+
+        mock_looter_cls.assert_called_once_with(smb, "00" * 20, task_files=payloads)
+        assert result == []
 
 
 # ============================================================================
@@ -495,6 +637,12 @@ class TestCredentialLooterInit:
             assert looter.smb_conn == mock_smb_connection
             assert looter.tasks == {}
             assert looter.credentials == []
+
+    def test_looter_uses_rich_logging_helpers(self):
+        """Looter must not use unconfigured stdlib logging."""
+        from taskhound.dpapi import looter as looter_module
+
+        assert not hasattr(looter_module, "logging")
 
 
 class TestOfflineDPAPICollectorInit:

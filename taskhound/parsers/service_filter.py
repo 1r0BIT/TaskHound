@@ -29,10 +29,13 @@ _BUILTIN_ACCOUNTS = {
     "network service",
 }
 
-# Prefixes that indicate virtual service accounts (NT SERVICE\*, etc.)
+# Prefixes that indicate local/virtual accounts (NT SERVICE\*, etc.)
 _BUILTIN_PREFIXES = (
     "nt service\\",
     "nt authority\\",
+    "builtin\\",
+    "iis apppool\\",
+    ".\\",
 )
 
 
@@ -81,7 +84,11 @@ def is_domain_account(account: str) -> bool:
 
     account = account.strip()
 
-    # Already confirmed not built-in by caller, so:
+    # Built-in/virtual accounts (NT AUTHORITY\*, NT SERVICE\*, .\*, BUILTIN\*,
+    # IIS APPPOOL\*) are local, never domain accounts.
+    if is_builtin_account(account):
+        return False
+
     # DOMAIN\user or user@domain.fqdn are clearly domain
     if "\\" in account or "@" in account:
         return True

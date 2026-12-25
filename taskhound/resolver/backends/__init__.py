@@ -9,7 +9,6 @@ from .bloodhound import (
     resolve_sid_via_bloodhound_api,
 )
 from .gc import (
-    get_discovered_gc_server,
     resolve_sid_via_global_catalog,
 )
 from .ldap import (
@@ -36,5 +35,4 @@ __all__ = [
     "batch_get_user_attributes",
     # Global Catalog
     "resolve_sid_via_global_catalog",
-    "get_discovered_gc_server",
 ]

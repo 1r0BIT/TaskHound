@@ -82,7 +82,7 @@ For when `--opsec` is too restrictive but you still want to reduce noise:
 | `--disable rpc` | LSARPC SID resolution, credential validation, CredGuard detection | Major noise reduction, lose name resolution and cred validation |
 | `--disable ldap` | LDAP SID resolution, tier-0 group checks, gMSA detection | Lose accurate classification unless BloodHound is available |
 | `--loot off` | DPAPI blob collection AND LSA extraction | No credential material at all |
-| `--loot files` | LSA secret extraction only (DPAPI collection still works) | Skip registry access, keep DPAPI blobs |
+| `--loot files` | DPAPI blob collection only (LSA/registry extraction disabled) | Skip registry access, keep DPAPI blobs |
 | `--disable credguard` | Credential Guard detection via remote registry | One less registry query |
 | `--disable validate-creds` | Task Scheduler RPC credential validation | No last-run-time analysis |
 

@@ -49,7 +49,7 @@ By default, `--auto-targets` filters out noise:
 | Filter | Default | Override |
 |--------|---------|----------|
 | Disabled computer accounts | Excluded | `--include-disabled` |
-| Stale accounts | Excluded | `--stale-threshold 180` (days) |
+| Stale accounts | Excluded | `--stale-threshold 60` (days, default; `0` disables) |
 | Domain Controllers | Excluded | `--include-dcs` |
 
 DCs are excluded because scanning them is noisy and usually not what you want during an engagement. If you genuinely need DC task enumeration, `--include-dcs` is there. No judgment.
@@ -112,7 +112,7 @@ SID resolution results are cached in a local SQLite database. This is more impor
 --clear-cache
 ```
 
-The cache lives alongside your TaskHound config. It's just SQLite, so you can inspect it with any SQLite tool if you're curious what's in there.
+The cache lives at `~/.taskhound/cache.db` by default. Override it with `--cache-file` or `[cache] file` in `taskhound.toml`. It's just SQLite, so you can inspect it with any SQLite tool if you're curious what's in there.
 
 ## DNS over TCP
 

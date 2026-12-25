@@ -30,6 +30,188 @@ def test_load_output_config(mock_tomllib):
     assert config["debug"] is True
 
 
+def test_load_output_config_string_format(mock_tomllib):
+    """A single [output].formats string must not be joined character-by-character."""
+    mock_tomllib.load.return_value = {"output": {"formats": "json"}}
+
+    with patch("builtins.open", mock_open(read_data=b"mock data")), patch("os.path.exists", return_value=True):
+        config = load_config()
+
+    assert config["output"] == "json"
+
+
+def test_toml_string_output_format_validates_as_single_format(tmp_path, monkeypatch):
+    """End-to-end: [output].formats = "json" parses as {"json"}, not {"j","s","o","n"}."""
+    (tmp_path / "config").mkdir()
+    (tmp_path / "config" / "taskhound.toml").write_text('[output]\nformats = "json"\n', encoding="utf-8")
+    offline_dir = tmp_path / "offline"
+    offline_dir.mkdir()
+    monkeypatch.chdir(tmp_path)
+
+    args = build_parser().parse_args(["--offline", str(offline_dir)])
+    validate_args(args)
+
+    assert args.output_formats == {"json"}
+
+
+def test_load_full_config_from_real_toml_file(tmp_path, monkeypatch):
+    """Every documented config key maps to its argparse destination from a real file."""
+    (tmp_path / "config").mkdir()
+    (tmp_path / "config" / "taskhound.toml").write_text(
+        """
+[authentication]
+username = "svc_taskhound"
+password = "Password123!"
+domain = "CORP.LOCAL"
+hashes = "aad3b435b51404eeaad3b435b51404ee:nt"
+kerberos = true
+aes_key = "00112233445566778899aabbccddeeff"
+
+[target]
+dc_ip = "dc01.corp.local"
+nameserver = "10.0.0.53"
+timeout = 60
+target = "10.0.0.1"
+targets_file = "targets.txt"
+threads = 10
+rate_limit = 5.0
+jitter = 5.0
+dns_tcp = false
+
+[scanning]
+offline = "./offline_data"
+include_local = true
+include_ms = false
+include_all = false
+unsaved_creds = true
+bh_data = "path/to/data.json"
+
+[opsec]
+enabled = false
+disable = ["ldap", "rpc"]
+enable = ["ldap"]
+
+[cache]
+ttl = 86400
+file = "/tmp/cache.db"
+
+[laps]
+enabled = false
+user = "Administrator"
+force = false
+
+[dpapi]
+loot = false
+key = "0x51e43225e5b43b25d3768a2ae7f99934cb35d3ea"
+
+[bloodhound]
+live = false
+connector = "http://127.0.0.1:8080"
+username = "admin"
+password = "password"
+api_key = "your-api-key-secret"
+api_key_id = "your-key-id"
+timeout = 120
+save_file = "bh_queries.json"
+
+[bloodhound.opengraph]
+mode = "upload"
+allow_orphans = false
+
+[ldap]
+user = "svc_ldap"
+password = "password"
+hashes = "LM:NT"
+domain = "domain.local"
+tier0 = false
+gc_server = "10.0.0.1"
+
+[output]
+formats = ["plain", "json"]
+dir = "./output"
+debug = false
+verbose = false
+""",
+        encoding="utf-8",
+    )
+    monkeypatch.chdir(tmp_path)
+
+    config = load_config()
+
+    assert config == {
+        "username": "svc_taskhound",
+        "password": "Password123!",
+        "domain": "CORP.LOCAL",
+        "hashes": "aad3b435b51404eeaad3b435b51404ee:nt",
+        "kerberos": True,
+        "aes_key": "00112233445566778899aabbccddeeff",
+        "dc_ip": "dc01.corp.local",
+        "nameserver": "10.0.0.53",
+        "timeout": 60,
+        "target": "10.0.0.1",
+        "targets_file": "targets.txt",
+        "threads": 10,
+        "rate_limit": 5.0,
+        "jitter": 5.0,
+        "dns_tcp": False,
+        "offline": "./offline_data",
+        "include_local": True,
+        "include_ms": False,
+        "include_all": False,
+        "unsaved_creds": True,
+        "bh_data": "path/to/data.json",
+        "opsec": False,
+        "config_disable": ["ldap", "rpc"],
+        "config_enable": ["ldap"],
+        "cache_ttl": 86400,
+        "cache_file": "/tmp/cache.db",
+        "laps": False,
+        "laps_user": "Administrator",
+        "force_laps": False,
+        "loot_mode": "off",
+        "dpapi_key": "0x51e43225e5b43b25d3768a2ae7f99934cb35d3ea",
+        "bh_live": False,
+        "bh_connector": "http://127.0.0.1:8080",
+        "bh_user": "admin",
+        "bh_password": "password",
+        "bh_api_key": "your-api-key-secret",
+        "bh_api_key_id": "your-key-id",
+        "bh_timeout": 120,
+        "bh_save": "bh_queries.json",
+        "opengraph": "upload",
+        "bh_allow_orphans": False,
+        "ldap_user": "svc_ldap",
+        "ldap_password": "password",
+        "ldap_hashes": "LM:NT",
+        "ldap_domain": "domain.local",
+        "ldap_tier0": False,
+        "gc_server": "10.0.0.1",
+        "output": "plain,json",
+        "output_dir": "./output",
+        "debug": False,
+        "verbose": False,
+    }
+
+
+@pytest.mark.parametrize(
+    ("scanning_opsec", "opsec_enabled"),
+    [(False, True), (True, False)],
+)
+def test_opsec_section_enabled_overrides_scanning_opsec(
+    tmp_path, monkeypatch, scanning_opsec, opsec_enabled
+):
+    """[opsec].enabled wins over [scanning].opsec regardless of relative values."""
+    (tmp_path / "config").mkdir()
+    (tmp_path / "config" / "taskhound.toml").write_text(
+        f"[scanning]\nopsec = {str(scanning_opsec).lower()}\n"
+        f"[opsec]\nenabled = {str(opsec_enabled).lower()}\n",
+        encoding="utf-8",
+    )
+    monkeypatch.chdir(tmp_path)
+
+    assert load_config() == {"opsec": opsec_enabled}
+
+
 class TestLoadConfigAuthentication:
     """Tests for authentication config loading."""
 

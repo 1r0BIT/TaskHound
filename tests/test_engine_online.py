@@ -293,3 +293,171 @@ class TestMatchDecryptedPasswordRealWorldScenarios:
         assert _match_decrypted_password("lowpriv", creds) == "LowPrivPass"
         assert _match_decrypted_password("highpriv", creds) == "HighPrivPass"
         assert _match_decrypted_password("Administrator", creds) == "AdminPass"
+
+
+# ============================================================================
+# Regression tests: process_target pipeline deduplication and contracts
+# ============================================================================
+
+from types import SimpleNamespace  # noqa: E402
+from unittest.mock import MagicMock, patch  # noqa: E402
+
+from taskhound.auth import AuthContext  # noqa: E402
+from taskhound.engine.online import process_target  # noqa: E402
+
+
+def _task_xml(runas: str = "CORP\\user", logon_type: str = "Password") -> bytes:
+    return f"""<?xml version="1.0" encoding="UTF-8"?>
+<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <RegistrationInfo>
+    <Date>2025-01-15T10:00:00</Date>
+    <Author>CORP\\admin</Author>
+  </RegistrationInfo>
+  <Principals>
+    <Principal id="Author">
+      <UserId>{runas}</UserId>
+      <LogonType>{logon_type}</LogonType>
+    </Principal>
+  </Principals>
+  <Settings>
+    <Enabled>true</Enabled>
+  </Settings>
+  <Actions Context="Author">
+    <Exec>
+      <Command>C:\\Windows\\System32\\cmd.exe</Command>
+    </Exec>
+  </Actions>
+</Task>
+""".encode()
+
+
+def _run_process_target(items, *, auth=None, enum_users=None, **kwargs):
+    auth = auth or AuthContext(username="user", password="pass", domain="CORP", dc_ip="10.0.0.1")
+    smb = MagicMock()
+    all_rows = []
+    with patch("taskhound.engine.online.smb_connect", return_value=smb) as mock_connect, \
+         patch("taskhound.engine.online.get_server_fqdn", return_value="HOST.CORP.LAB"), \
+         patch("taskhound.engine.online.get_server_sid", return_value="S-1-5-21-1-2-3-1000"), \
+         patch("taskhound.engine.online.smb_listdir", return_value=[]), \
+         patch("taskhound.engine.online.crawl_tasks", return_value=list(items)), \
+         patch("taskhound.engine.online.prefetch_pwd_last_set", return_value={}), \
+         patch("taskhound.engine.online.prefetch_tier0_members", return_value={}), \
+         patch("taskhound.engine.online.enumerate_local_users", return_value=enum_users or {}) as mock_enum, \
+         patch("taskhound.engine.online.perform_credential_validation", return_value={}) as mock_cred, \
+         patch("taskhound.utils.cache_manager.get_cache", return_value=None):
+        lines, laps_result = process_target("10.0.0.1", all_rows, auth=auth, **kwargs)
+
+    return SimpleNamespace(
+        lines=lines,
+        rows=all_rows,
+        smb=smb,
+        smb_connect=mock_connect,
+        enum=mock_enum,
+        cred=mock_cred,
+        laps_result=laps_result,
+    )
+
+
+class TestProcessTargetLocalUsers:
+    """SAMR local-user enumeration only runs when requested or needed."""
+
+    def test_skips_when_not_collected_and_no_services(self):
+        res = _run_process_target(
+            [("Task1", _task_xml())],
+            collect_local_users=False,
+        )
+        res.enum.assert_not_called()
+
+    def test_runs_once_when_collect_local_users_enabled(self):
+        res = _run_process_target(
+            [("Task1", _task_xml())],
+            collect_local_users=True,
+        )
+        assert res.enum.call_count == 1
+
+    def test_services_reuses_early_enumeration(self):
+        with patch("taskhound.engine.helpers.perform_service_enumeration", return_value=[]) as mock_svc:
+            res = _run_process_target(
+                [("Task1", _task_xml())],
+                collect_local_users=False,
+                services=True,
+                enum_users={"localuser": 500},
+            )
+
+        assert res.enum.call_count == 1
+        mock_svc.assert_called_once()
+        assert mock_svc.call_args.kwargs["local_accounts"] == {"localuser"}
+
+
+class TestProcessTargetParsing:
+    """Each task XML is parsed exactly once across the pipeline."""
+
+    def test_parse_task_xml_called_once_per_task_with_validation(self):
+        from taskhound.parsers.task_xml import parse_task_xml as real_parse
+
+        items = [
+            ("Task1", _task_xml()),
+            ("Task2", _task_xml("CORP\\other")),
+        ]
+        with patch("taskhound.engine.online.parse_task_xml", wraps=real_parse) as mock_parse:
+            res = _run_process_target(items, validate_creds=True)
+
+        assert mock_parse.call_count == len(items)
+        # Validation ran using the pre-parsed metadata and got both password tasks.
+        res.cred.assert_called_once()
+        assert res.cred.call_args.args[1] == ["Task1", "Task2"]
+
+
+class TestProcessTargetSidResolution:
+    """A failed SID resolution must happen only once per task."""
+
+    def test_failed_sid_not_resolved_again_by_printer(self):
+        failed_display = "S-1-5-21-1-2-3-1102 (SID - could not resolve)"
+        item = ("Task1", _task_xml(runas="S-1-5-21-1-2-3-1102"))
+
+        with patch(
+            "taskhound.engine.online.format_runas_with_sid_resolution",
+            return_value=(failed_display, None),
+        ) as mock_online_resolve, patch(
+            "taskhound.output.printer.format_runas_with_sid_resolution",
+        ) as mock_printer_resolve:
+            res = _run_process_target([item], no_rpc=True)
+
+        assert mock_online_resolve.call_count == 1
+        mock_printer_resolve.assert_not_called()
+        assert failed_display in "\n".join(res.lines)
+
+
+class TestProcessTargetContracts:
+    """SMB/RPC calls use the explicit credential and session contracts."""
+
+    def test_smb_connect_receives_password_and_hashes_separately(self):
+        auth = AuthContext(
+            username="user",
+            password="P@ss:word",
+            hashes="aad3b435b51404eeaad3b435b51404ee:31d6cfe0d16ae931b73c59d7e0c089c0",
+            domain="CORP",
+            dc_ip="10.0.0.1",
+            timeout=33,
+        )
+
+        res = _run_process_target([("Task1", _task_xml())], auth=auth)
+
+        kwargs = res.smb_connect.call_args.kwargs
+        assert kwargs["password"] == "P@ss:word"
+        assert kwargs["hashes"] == auth.hashes
+        assert kwargs["timeout"] == 33
+
+    def test_credential_validation_reuses_smb_and_timeout(self):
+        auth = AuthContext(username="user", password="pass", domain="CORP", dc_ip="10.0.0.1", timeout=33)
+
+        res = _run_process_target(
+            [("Task1", _task_xml())],
+            auth=auth,
+            validate_creds=True,
+        )
+
+        res.cred.assert_called_once()
+        kwargs = res.cred.call_args.kwargs
+        assert kwargs["smb"] is res.smb
+        assert kwargs["timeout"] == 33

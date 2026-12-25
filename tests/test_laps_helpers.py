@@ -282,4 +282,4 @@ class TestPrintLapsSummary:
         print_laps_summary(mock_cache, successes=0, failures=failures)
 
         captured = capsys.readouterr()
-        assert "unsupported" in captured.out.lower()
+        assert "Encrypted (failed)" in captured.out

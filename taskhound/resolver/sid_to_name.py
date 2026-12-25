@@ -19,7 +19,6 @@ from typing import Any
 from ..utils.cache_manager import get_cache
 from ..utils.logging import debug, info
 from .backends import (
-    get_discovered_gc_server,
     resolve_sid_from_bloodhound,
     resolve_sid_via_bloodhound_api,
     resolve_sid_via_dc_lsarpc,
@@ -157,6 +156,12 @@ def resolve_sid(
             cache.set("sids", sid, resolved_name)
             cache.delete("sid_failures", sid)
 
+    def _record_failure() -> None:
+        if cache:
+            cache.increment("sid_failures", sid, max_value=3)
+
+    backend_attempted = False
+
     # =========================================================================
     # Tier 2: BloodHound (offline data + API)
     # =========================================================================
@@ -205,12 +210,14 @@ def resolve_sid(
             gc_server=gc_server,
             cache=cache,
             cache_success=_cache_success,
+            record_failure=_record_failure,
         )
 
     # =========================================================================
     # Tier 3: Target LSARPC (SMB to target host)
     # =========================================================================
     if smb_connection and not no_rpc:
+        backend_attempted = True
         resolved = resolve_sid_via_smb(sid, smb_connection)
         if resolved:
             debug(f"[Tier 3] Target LSARPC: {sid} → {resolved}")
@@ -224,6 +231,7 @@ def resolve_sid(
         sid_prefix_local = get_domain_sid_prefix(sid)
         if sid_prefix_local:
             debug(f"[Tier 3.5] Trying DC LSARPC for local domain SID: {sid}")
+            backend_attempted = True
             resolved = resolve_sid_via_dc_lsarpc(
                 sid, dc_ip, domain or "", username, password, hashes, kerberos, aes_key
             )
@@ -240,12 +248,29 @@ def resolve_sid(
     ldap_auth_domain, ldap_auth_user, ldap_auth_password, ldap_auth_hashes = effective_ldap_creds(
         domain, username, password, hashes, ldap_domain, ldap_user, ldap_password, ldap_hashes
     )
-    use_kerberos_for_ldap = kerberos and not (ldap_password or ldap_hashes)
+    has_ldap_secret_override = bool(ldap_password or ldap_hashes)
+    use_kerberos_for_ldap = (kerberos or bool(aes_key)) and not has_ldap_secret_override
+    effective_aes_key = aes_key if not has_ldap_secret_override else None
+    ldap_auth_available = bool(
+        ldap_auth_password or ldap_auth_hashes or use_kerberos_for_ldap or effective_aes_key
+    )
 
-    if not no_ldap and ldap_auth_domain and ldap_auth_user:
+    if (
+        not no_ldap
+        and ldap_auth_domain
+        and ldap_auth_user
+        and ldap_auth_available
+    ):
+        backend_attempted = True
         resolved = resolve_sid_via_ldap(
-            sid, ldap_auth_domain, dc_ip, ldap_auth_user, ldap_auth_password,
-            ldap_auth_hashes, use_kerberos_for_ldap
+            sid=sid,
+            domain=ldap_auth_domain,
+            dc_ip=dc_ip,
+            username=ldap_auth_user,
+            password=ldap_auth_password,
+            hashes=ldap_auth_hashes,
+            kerberos=use_kerberos_for_ldap,
+            aes_key=effective_aes_key,
         )
         if resolved:
             debug(f"[Tier 4] LDAP: {sid} → {resolved}")
@@ -262,16 +287,19 @@ def resolve_sid(
             _cache_success(local_name)
             return f"{local_name} ({sid})", local_name
         debug(f"[Unresolved] Unknown domain: {sid}")
+        if backend_attempted:
+            _record_failure()
         return f"{sid} (SID - unknown domain)", None
 
-    # Record failure
-    if cache:
-        cache.increment("sid_failures", sid, max_value=3)
+    # Record failure only when a real backend was attempted. Offline/disabled
+    # runs (--no-ldap, --opsec, missing auth) must not poison the failure cache.
+    if backend_attempted:
+        _record_failure()
 
     # Return appropriate message
     if no_ldap:
         return f"{sid} (SID - LDAP disabled)", None
-    elif not ldap_auth_domain or not ldap_auth_user:
+    elif not ldap_auth_domain or not ldap_auth_user or not ldap_auth_available:
         return f"{sid} (SID - insufficient auth)", None
     else:
         return f"{sid} (SID - could not resolve)", None
@@ -298,6 +326,7 @@ def _resolve_foreign_sid(
     gc_server: str | None,
     cache: Any,
     cache_success: Callable[..., Any],
+    record_failure: Callable[[], Any] | None = None,
 ) -> tuple[str, str | None]:
     """
     Handle resolution for foreign domain SIDs (different domain than local).
@@ -309,6 +338,7 @@ def _resolve_foreign_sid(
     """
     debug(f"[Foreign] Handling foreign domain SID: {sid}")
     trust_fqdn: str | None
+    backend_attempted = False
 
     # CASE 1: Known external trust (different forest - GC won't help)
     if trust_data and is_external_trust(trust_data):
@@ -325,6 +355,7 @@ def _resolve_foreign_sid(
 
         # Try DC LSARPC (DC can follow trust paths)
         if not no_rpc and dc_ip and username:
+            backend_attempted = True
             resolved = resolve_sid_via_dc_lsarpc(
                 sid, dc_ip, domain or "", username, password, hashes, kerberos, aes_key
             )
@@ -350,6 +381,7 @@ def _resolve_foreign_sid(
 
         # Try DC LSARPC
         if not no_rpc and dc_ip and username:
+            backend_attempted = True
             resolved = resolve_sid_via_dc_lsarpc(
                 sid, dc_ip, domain or "", username, password, hashes, kerberos, aes_key
             )
@@ -365,6 +397,8 @@ def _resolve_foreign_sid(
             cache_success(local_name)
             return f"{local_name} ({sid})", local_name
 
+        if backend_attempted and record_failure:
+            record_failure()
         return f"{sid} (SID - unknown domain)", None
 
     # CASE 4: Intra-forest trust or unknown - try DC LSARPC then GC
@@ -374,6 +408,7 @@ def _resolve_foreign_sid(
 
     # Try DC LSARPC first
     if not no_rpc and dc_ip and username:
+        backend_attempted = True
         resolved = resolve_sid_via_dc_lsarpc(
             sid, dc_ip, domain or "", username, password, hashes, kerberos, aes_key
         )
@@ -388,18 +423,24 @@ def _resolve_foreign_sid(
     ldap_auth_domain, ldap_auth_user, ldap_auth_password, ldap_auth_hashes = effective_ldap_creds(
         domain, username, password, hashes, ldap_domain, ldap_user, ldap_password, ldap_hashes
     )
-    use_kerberos_for_ldap = kerberos and not (ldap_password or ldap_hashes)
+    has_ldap_secret_override = bool(ldap_password or ldap_hashes)
+    use_kerberos_for_ldap = (kerberos or bool(aes_key)) and not has_ldap_secret_override
+    effective_aes_key = aes_key if not has_ldap_secret_override else None
+    ldap_auth_available = bool(
+        ldap_auth_password or ldap_auth_hashes or use_kerberos_for_ldap or effective_aes_key
+    )
 
-    if not no_ldap and ldap_auth_domain and ldap_auth_user:
-        effective_gc = gc_server or get_discovered_gc_server(ldap_auth_domain)
+    if not no_ldap and ldap_auth_domain and ldap_auth_user and ldap_auth_available:
+        backend_attempted = True
         resolved = resolve_sid_via_global_catalog(
             sid=sid,
             domain=ldap_auth_domain,
-            gc_server=effective_gc,
+            gc_server=gc_server,
             username=ldap_auth_user,
             password=ldap_auth_password,
             hashes=ldap_auth_hashes,
             kerberos=use_kerberos_for_ldap,
+            aes_key=effective_aes_key,
         )
         if resolved:
             debug(f"[Foreign] GC: {sid} → {resolved}")
@@ -425,6 +466,8 @@ def _resolve_foreign_sid(
             cache_success(trust_name)
             return f"{trust_name} ({sid})", trust_name
 
+    if backend_attempted and record_failure:
+        record_failure()
     return f"{sid} (SID - foreign domain)", None
 
 

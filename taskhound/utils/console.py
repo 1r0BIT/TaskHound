@@ -9,6 +9,7 @@
 # - Live progress bar for async scanning
 # - Rich tables for summary output
 
+import os
 import threading
 from contextlib import contextmanager
 
@@ -100,7 +101,11 @@ def info(msg: str, verbose_only: bool = False):
 
 
 def debug(msg: str, exc_info: bool = False):
-    """Print a debug message in dim text. Thread-safe."""
+    """Print a debug message in dim text. Thread-safe.
+
+    Enabled by ``set_verbosity(..., debug=True)`` or by the ``DEBUG`` /
+    ``TASKHOUND_DEBUG`` environment variables.
+    """
     if not _is_debug():
         return
     with _output_lock:
@@ -116,20 +121,40 @@ def debug(msg: str, exc_info: bool = False):
 _VERBOSE = False
 _DEBUG = False
 
+_ENV_DEBUG_FLAGS = ("DEBUG", "TASKHOUND_DEBUG")
+_FALSY_ENV_VALUES = {"", "0", "false", "no", "off"}
+
+
+def _env_debug_enabled() -> bool:
+    """Return True when DEBUG or TASKHOUND_DEBUG enables debug output.
+
+    The environment is checked on every call so changes (and test
+    monkeypatching) take effect immediately without mutating os.environ.
+    """
+    return any(
+        os.getenv(name, "").strip().lower() not in _FALSY_ENV_VALUES
+        for name in _ENV_DEBUG_FLAGS
+    )
+
 
 def set_verbosity(verbose: bool, debug: bool):
-    """Set verbosity levels."""
+    """Set explicit verbosity levels.
+
+    Updates/clears both flags together. Environment-based debug flags
+    (DEBUG / TASKHOUND_DEBUG) are read dynamically and are never written
+    or cleared here.
+    """
     global _VERBOSE, _DEBUG
     _VERBOSE = verbose
     _DEBUG = debug
 
 
 def _is_verbose() -> bool:
-    return _VERBOSE or _DEBUG
+    return _VERBOSE or _is_debug()
 
 
 def _is_debug() -> bool:
-    return _DEBUG
+    return _DEBUG or _env_debug_enabled()
 
 
 # =============================================================================

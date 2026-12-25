@@ -9,7 +9,6 @@ from .extractor import (
     LSAExtractionResult,
     ServiceCredential,
     extract_lsa_secrets,
-    extract_service_credentials,
 )
 
-__all__ = ["GMSACredential", "LSAExtractionResult", "ServiceCredential", "extract_lsa_secrets", "extract_service_credentials"]
+__all__ = ["GMSACredential", "LSAExtractionResult", "ServiceCredential", "extract_lsa_secrets"]

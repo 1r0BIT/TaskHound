@@ -5,6 +5,7 @@ import subprocess
 import sys
 import tomllib
 import traceback
+from collections.abc import Callable
 from typing import Any
 
 from rich.console import Console
@@ -154,12 +155,125 @@ class OnceOnly(argparse.Action):
     Custom argparse Action to prevent arguments from being specified multiple times.
     This is critical for preventing CLI parsing bugs where a flag (e.g. -d)
     is accidentally reused as part of another flag's value (e.g. -debug).
+
+    Explicit CLI occurrences are tracked separately from defaults so values
+    injected from a config file (via set_defaults) can be overridden on the
+    command line, while two CLI occurrences still error.
     """
 
     def __call__(self, parser, namespace, values, option_string=None):
-        if getattr(namespace, self.dest, None) is not None:
+        seen = getattr(namespace, "_onceonly_seen", None)
+        if seen is None:
+            seen = set()
+            namespace._onceonly_seen = seen
+        if self.dest in seen:
             raise argparse.ArgumentError(self, f"Argument {option_string} can only be specified once.")
+        seen.add(self.dest)
         setattr(namespace, self.dest, values)
+
+
+class TaskHoundArgumentParser(argparse.ArgumentParser):
+    """ArgumentParser that resets the per-parse OnceOnly occurrence tracker."""
+
+    def parse_known_args(self, args=None, namespace=None):
+        if namespace is None:
+            namespace = argparse.Namespace()
+        namespace._onceonly_seen = set()
+        try:
+            return super().parse_known_args(args, namespace)
+        finally:
+            del namespace._onceonly_seen
+
+
+def _loot_mode(value: Any) -> str:
+    return "full" if value else "off"
+
+
+def _output_formats(value: Any) -> str:
+    return value if isinstance(value, str) else ",".join(value)
+
+
+# (section path, {toml key: (argparse dest, optional value transform)}).
+# Section order matters: [opsec].enabled overrides [scanning].opsec when both are set.
+_CONFIG_MAPPING: tuple[
+    tuple[tuple[str, ...], dict[str, tuple[str, Callable[[Any], Any] | None]]], ...
+] = (
+    (("authentication",), {
+        "username": ("username", None),
+        "password": ("password", None),
+        "domain": ("domain", None),
+        "hashes": ("hashes", None),
+        "kerberos": ("kerberos", None),
+        "aes_key": ("aes_key", None),
+    }),
+    (("target",), {
+        "dc_ip": ("dc_ip", None),
+        "nameserver": ("nameserver", None),
+        "timeout": ("timeout", None),
+        "target": ("target", None),
+        "targets_file": ("targets_file", None),
+        "threads": ("threads", None),
+        "rate_limit": ("rate_limit", None),
+        "jitter": ("jitter", None),
+        "dns_tcp": ("dns_tcp", None),
+    }),
+    (("scanning",), {
+        "offline": ("offline", None),
+        "include_local": ("include_local", None),
+        "opsec": ("opsec", None),
+        "unsaved_creds": ("unsaved_creds", None),
+        "include_ms": ("include_ms", None),
+        "include_all": ("include_all", None),
+        "bh_data": ("bh_data", None),
+    }),
+    (("opsec",), {
+        "enabled": ("opsec", None),
+        "disable": ("config_disable", None),
+        "enable": ("config_enable", None),
+    }),
+    (("cache",), {
+        "ttl": ("cache_ttl", None),
+        "file": ("cache_file", None),
+    }),
+    (("laps",), {
+        "enabled": ("laps", None),
+        "user": ("laps_user", None),
+        "force": ("force_laps", None),
+    }),
+    (("dpapi",), {
+        "loot": ("loot_mode", _loot_mode),
+        "key": ("dpapi_key", None),
+    }),
+    (("bloodhound",), {
+        "live": ("bh_live", None),
+        "connector": ("bh_connector", None),
+        "username": ("bh_user", None),
+        "password": ("bh_password", None),
+        "api_key": ("bh_api_key", None),
+        "api_key_id": ("bh_api_key_id", None),
+        "timeout": ("bh_timeout", None),
+        "save_file": ("bh_save", None),
+    }),
+    # Node icons/colors are declared in the v9 extension schema (opengraph/schema.py).
+    (("bloodhound", "opengraph"), {
+        "mode": ("opengraph", None),
+        "allow_orphans": ("bh_allow_orphans", None),
+    }),
+    (("ldap",), {
+        "user": ("ldap_user", None),
+        "password": ("ldap_password", None),
+        "hashes": ("ldap_hashes", None),
+        "domain": ("ldap_domain", None),
+        "tier0": ("ldap_tier0", None),
+        "gc_server": ("gc_server", None),
+    }),
+    (("output",), {
+        "formats": ("output", _output_formats),
+        "dir": ("output_dir", None),
+        "debug": ("debug", None),
+        "verbose": ("verbose", None),
+    }),
+)
 
 
 def load_config() -> dict[str, Any]:
@@ -196,151 +310,20 @@ def load_config() -> dict[str, Any]:
 
     # Flatten and map config to argparse destinations
     defaults = {}
-
-    # Authentication
-    auth = config_data.get("authentication", {})
-    if "username" in auth:
-        defaults["username"] = auth["username"]
-    if "password" in auth:
-        defaults["password"] = auth["password"]
-    if "domain" in auth:
-        defaults["domain"] = auth["domain"]
-    if "hashes" in auth:
-        defaults["hashes"] = auth["hashes"]
-    if "kerberos" in auth:
-        defaults["kerberos"] = auth["kerberos"]
-    if "aes_key" in auth:
-        defaults["aes_key"] = auth["aes_key"]
-
-    # Target
-    target = config_data.get("target", {})
-    if "dc_ip" in target:
-        defaults["dc_ip"] = target["dc_ip"]
-    if "nameserver" in target:
-        defaults["nameserver"] = target["nameserver"]
-    if "timeout" in target:
-        defaults["timeout"] = target["timeout"]
-    if "target" in target:
-        defaults["target"] = target["target"]
-    if "targets_file" in target:
-        defaults["targets_file"] = target["targets_file"]
-    if "threads" in target:
-        defaults["threads"] = target["threads"]
-    if "rate_limit" in target:
-        defaults["rate_limit"] = target["rate_limit"]
-    if "jitter" in target:
-        defaults["jitter"] = target["jitter"]
-    if "dns_tcp" in target:
-        defaults["dns_tcp"] = target["dns_tcp"]
-
-    # Scanning
-    scan = config_data.get("scanning", {})
-    if "offline" in scan:
-        defaults["offline"] = scan["offline"]
-    if "include_local" in scan:
-        defaults["include_local"] = scan["include_local"]
-    if "opsec" in scan:
-        defaults["opsec"] = scan["opsec"]
-    if "unsaved_creds" in scan:
-        defaults["unsaved_creds"] = scan["unsaved_creds"]
-    if "include_ms" in scan:
-        defaults["include_ms"] = scan["include_ms"]
-    if "include_all" in scan:
-        defaults["include_all"] = scan["include_all"]
-    if "bh_data" in scan:
-        defaults["bh_data"] = scan["bh_data"]
-
-    # OPSEC settings - subsystem disable/enable lists (tokens: see SUBSYSTEMS)
-    opsec_section = config_data.get("opsec", {})
-    if "enabled" in opsec_section:
-        defaults["opsec"] = opsec_section["enabled"]
-    if "disable" in opsec_section:
-        defaults["config_disable"] = opsec_section["disable"]
-    if "enable" in opsec_section:
-        defaults["config_enable"] = opsec_section["enable"]
-
-    # Cache
-    cache = config_data.get("cache", {})
-    if "ttl" in cache:
-        defaults["cache_ttl"] = cache["ttl"]
-    if "file" in cache:
-        defaults["cache_file"] = cache["file"]
-
-    # LAPS
-    laps = config_data.get("laps", {})
-    if "enabled" in laps:
-        defaults["laps"] = laps["enabled"]
-    if "user" in laps:
-        defaults["laps_user"] = laps["user"]
-    if "force" in laps:
-        defaults["force_laps"] = laps["force"]
-
-    # DPAPI
-    dpapi = config_data.get("dpapi", {})
-    if "loot" in dpapi:
-        defaults["loot_mode"] = "full" if dpapi["loot"] else "off"
-    if "key" in dpapi:
-        defaults["dpapi_key"] = dpapi["key"]
-
-    # BloodHound
-    bh = config_data.get("bloodhound", {})
-    if "live" in bh:
-        defaults["bh_live"] = bh["live"]
-    if "connector" in bh:
-        defaults["bh_connector"] = bh["connector"]
-    if "username" in bh:
-        defaults["bh_user"] = bh["username"]
-    if "password" in bh:
-        defaults["bh_password"] = bh["password"]
-    if "api_key" in bh:
-        defaults["bh_api_key"] = bh["api_key"]
-    if "api_key_id" in bh:
-        defaults["bh_api_key_id"] = bh["api_key_id"]
-    if "timeout" in bh:
-        defaults["bh_timeout"] = bh["timeout"]
-    if "save_file" in bh:
-        defaults["bh_save"] = bh["save_file"]
-
-    # BloodHound OpenGraph
-    bhog = bh.get("opengraph", {})
-    if "mode" in bhog:
-        defaults["opengraph"] = bhog["mode"]
-    # Node icons/colors are declared in the v9 extension schema (opengraph/schema.py).
-    if "allow_orphans" in bhog:
-        defaults["bh_allow_orphans"] = bhog["allow_orphans"]
-
-    # LDAP
-    ldap = config_data.get("ldap", {})
-    if "user" in ldap:
-        defaults["ldap_user"] = ldap["user"]
-    if "password" in ldap:
-        defaults["ldap_password"] = ldap["password"]
-    if "hashes" in ldap:
-        defaults["ldap_hashes"] = ldap["hashes"]
-    if "domain" in ldap:
-        defaults["ldap_domain"] = ldap["domain"]
-    if "tier0" in ldap:
-        defaults["ldap_tier0"] = ldap["tier0"]
-    if "gc_server" in ldap:
-        defaults["gc_server"] = ldap["gc_server"]
-
-    # Output
-    output = config_data.get("output", {})
-    if "formats" in output:
-        # New-style: output.formats = ["plain", "json"]
-        defaults["output"] = ",".join(output["formats"])
-    if "dir" in output:
-        defaults["output_dir"] = output["dir"]
-    if "debug" in output:
-        defaults["debug"] = output["debug"]
-    if "verbose" in output:
-        defaults["verbose"] = output["verbose"]
+    for section_path, mapping in _CONFIG_MAPPING:
+        section: Any = config_data
+        for name in section_path:
+            section = section.get(name, {})
+        for key, (dest, transform) in mapping.items():
+            if key in section:
+                value = section[key]
+                defaults[dest] = transform(value) if transform else value
 
     return defaults
 
 
 def build_parser() -> argparse.ArgumentParser:
-    ap = argparse.ArgumentParser(
+    ap = TaskHoundArgumentParser(
         prog="taskhound",
         description="Windows Privileged Scheduled Task Discovery Tool for fun and profit.",
         formatter_class=TableRichHelpFormatter,
@@ -691,23 +674,46 @@ def build_parser() -> argparse.ArgumentParser:
 VALID_OUTPUT_FORMATS = {"plain", "json", "csv", "html"}
 
 
+def _validate_existing_dir(path: str, missing_msg: str, not_dir_msg: str) -> None:
+    """Validate that a path exists and is a directory, or exit with a clear error."""
+    if not os.path.exists(path):
+        print(f"[!] {missing_msg}: {path}")
+        sys.exit(1)
+    if not os.path.isdir(path):
+        print(f"[!] {not_dir_msg}: {path}")
+        sys.exit(1)
+
+
+def _parse_output_formats(value: Any) -> set[str]:
+    """Parse --output / [output].formats (comma-separated string or list) into a set."""
+    if isinstance(value, str):
+        raw_formats = value.split(",")
+    else:
+        raw_formats = value
+    formats: set[str] = set()
+    for raw in raw_formats:
+        fmt = str(raw).strip().lower()
+        if fmt not in VALID_OUTPUT_FORMATS:
+            print(f"[!] ERROR: Invalid output format '{fmt}'")
+            print(f"[!] Valid formats: {', '.join(sorted(VALID_OUTPUT_FORMATS))}")
+            sys.exit(1)
+        formats.add(fmt)
+    return formats
+
+
 def validate_args(args):
+    # --aes-key implies Kerberos authentication (ccache/AES path) on every code path
+    if getattr(args, "aes_key", None):
+        args.kerberos = True
+
     # --services-only implies --services
     if getattr(args, "services_only", False):
         args.services = True
 
-    # Parse and validate --output formats
-    args.output_formats = set()
+    # Parse and validate --output formats (default: plain)
     if args.output:
-        for fmt in args.output.lower().split(","):
-            fmt = fmt.strip()
-            if fmt not in VALID_OUTPUT_FORMATS:
-                print(f"[!] ERROR: Invalid output format '{fmt}'")
-                print(f"[!] Valid formats: {', '.join(sorted(VALID_OUTPUT_FORMATS))}")
-                sys.exit(1)
-            args.output_formats.add(fmt)
+        args.output_formats = _parse_output_formats(args.output)
     else:
-        # Default to plain output
         args.output_formats = {"plain"}
 
     # Parse --ldap-creds '[DOMAIN/]USER[:PASSWORD]' into the ldap_* fields every consumer
@@ -885,31 +891,29 @@ def validate_args(args):
             print("[!] Choose either live connection OR file import")
             sys.exit(1)
 
-    # Offline mode validation
+    # Offline / offline-disk mode validation. Mutual exclusion is checked first so it
+    # is reachable even when --offline would otherwise return early.
+    if args.offline and args.offline_disk:
+        print("[!] ERROR: Cannot use both --offline and --offline-disk")
+        print("[!] Use --offline for TaskHound backup dirs, --offline-disk for mounted Windows filesystems")
+        sys.exit(1)
+
     if args.offline:
-        # In offline mode, check that the path exists and is a directory
-        if not os.path.exists(args.offline):
-            print(f"[!] Offline directory does not exist: {args.offline}")
-            sys.exit(1)
-        if not os.path.isdir(args.offline):
-            print(f"[!] Offline path must be a directory: {args.offline}")
-            sys.exit(1)
+        _validate_existing_dir(
+            args.offline,
+            "Offline directory does not exist",
+            "Offline path must be a directory",
+        )
         # Skip authentication validation for offline mode
         return
 
     # Offline disk mode validation (mounted Windows filesystem)
     if args.offline_disk:
-        if not os.path.exists(args.offline_disk):
-            print(f"[!] Offline disk mount point does not exist: {args.offline_disk}")
-            sys.exit(1)
-        if not os.path.isdir(args.offline_disk):
-            print(f"[!] Offline disk path must be a directory: {args.offline_disk}")
-            sys.exit(1)
-        # Cannot combine with --offline
-        if args.offline:
-            print("[!] ERROR: Cannot use both --offline and --offline-disk")
-            print("[!] Use --offline for TaskHound backup dirs, --offline-disk for mounted Windows filesystems")
-            sys.exit(1)
+        _validate_existing_dir(
+            args.offline_disk,
+            "Offline disk mount point does not exist",
+            "Offline disk path must be a directory",
+        )
         # Skip authentication validation for offline disk mode
         return
 

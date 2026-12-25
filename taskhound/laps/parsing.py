@@ -2,7 +2,6 @@
 import json
 import re
 
-from ..utils.date_parser import parse_filetime_hex
 from .exceptions import LAPSParseError
 
 # =============================================================================
@@ -50,7 +49,3 @@ def parse_mslaps_password(json_data: str, default_username: str | None = None) -
     is_encrypted = len(password) > 50 and bool(re.match(r"^[A-Za-z0-9+/]+=*$", password))
 
     return password, username, is_encrypted
-
-
-# Alias for backward compatibility - parse_filetime_hex imported from utils.date_parser
-parse_filetime = parse_filetime_hex

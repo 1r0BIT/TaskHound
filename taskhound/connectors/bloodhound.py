@@ -51,22 +51,22 @@ class BloodHoundConnector:
 
     def __init__(
         self,
-        bh_type: str,
         ip: str,
         username: str | None = None,
         password: str | None = None,
         api_key: str | None = None,
         api_key_id: str | None = None,
-        timeout: int = 120,
+        timeout: int | None = None,
     ):
-        self.bh_type = bh_type  # always 'bhce' (legacy backend removed)
         self.ip = ip
         self.username = username
         self.password = password
         self.api_key = api_key
         self.api_key_id = api_key_id
-        self.timeout = timeout
+        self.timeout = timeout if timeout is not None else 120
         self.users_data: dict[str, Any] = {}
+        self._user_groups_cache: dict[str, tuple[list[str], list[str]]] = {}
+        self._cross_domain_cache: dict[tuple[str, str], dict[str, str | None] | None] = {}
 
         # Initialize authenticator for BHCE
         # ip can be a full URI (http://host:port) or just hostname
@@ -80,7 +80,7 @@ class BloodHoundConnector:
             password=password,
             api_key=api_key,
             api_key_id=api_key_id,
-            timeout=timeout,
+            timeout=self.timeout,
         )
 
     def run_cypher_query(self, query: str) -> dict | None:
@@ -198,15 +198,22 @@ class BloodHoundConnector:
                 if "nodes" in response_data:
                     # Handle direct node results (from simple user queries)
                     nodes = response_data["nodes"]
+                    user_nodes: list[tuple[dict, str]] = []
+                    usernames: list[str] = []
                     for _, node_data in nodes.items():
                         if node_data.get("kind") == "User":
-                            properties = node_data.get("properties", {})
-                            # Get group memberships for this user
-                            username = properties.get("samaccountname", "")
-                            group_sids, group_names = self._get_user_groups_bhce(username)
-                            properties["group_sids"] = group_sids
-                            properties["group_names"] = group_names
-                            self._process_bhce_user(properties, users_found)
+                            properties = node_data.get("properties", {}) or {}
+                            username = properties.get("samaccountname", "") or ""
+                            user_nodes.append((properties, username))
+                            if username:
+                                usernames.append(username)
+                    # One batched query for all users instead of N+1 per user.
+                    groups_by_user = self._get_users_groups_bhce(usernames) if usernames else {}
+                    for properties, username in user_nodes:
+                        group_sids, group_names = groups_by_user.get(username.lower(), ([], []))
+                        properties["group_sids"] = list(group_sids)
+                        properties["group_names"] = list(group_names)
+                        self._process_bhce_user(properties, users_found)
 
                 elif isinstance(response_data, list):
                     # Handle list format (from path queries)
@@ -261,45 +268,140 @@ class BloodHoundConnector:
             warn("BloodHound BHCE query timed out")
             return False
 
-    def _get_user_groups_bhce(self, username: str) -> tuple:
-        """Get group memberships for a user in BHCE"""
-        if not username:
-            return [], []
+    @staticmethod
+    def _cypher_literal(value: str) -> str:
+        """Escape a string as a single-quoted Cypher literal."""
+        escaped = value.replace("\\", "\\\\").replace("'", "\\'")
+        return f"'{escaped}'"
+
+    def _get_users_groups_bhce(self, usernames: list[str]) -> dict[str, tuple[list[str], list[str]]]:
+        """Get group memberships for multiple users with a single Cypher query.
+
+        Returns a mapping of lowercase samaccountname -> (group_sids, group_names).
+        """
+        unique: list[str] = []
+        seen: set[str] = set()
+        for username in usernames:
+            if not username:
+                continue
+            key = username.lower()
+            if key not in seen:
+                seen.add(key)
+                unique.append(key)
+
+        result: dict[str, tuple[list[str], list[str]]] = {u: ([], []) for u in unique}
+        if not unique:
+            return result
 
         try:
-            # Query for this user's group memberships using samaccountname
-            group_query = f"""
-            MATCH (u:User {{samaccountname: "{username}"}})-[:MemberOf*1..]->(g:Group)
-            RETURN g
-            """
+            values = ", ".join(self._cypher_literal(u) for u in unique)
+            query = (
+                "MATCH p = (u:User)-[:MemberOf*1..]->(g:Group) "
+                f"WHERE toLower(u.samaccountname) IN [{values}] RETURN p"
+            )
+            data = self.run_cypher_query(query)
+            if not data:
+                return result
 
-            # run_cypher_query handles auth and returns the node in the "nodes" map
-            data = self.run_cypher_query(group_query)
+            data_section = data.get("data", {})
+            nodes = data_section.get("nodes", {}) if isinstance(data_section, dict) else {}
+            edges = data_section.get("edges", []) if isinstance(data_section, dict) else []
 
-            if data:
-                # Parse the response to extract group data
-                # run_cypher_query returns the JSON response directly
-                group_sids = []
-                group_names = []
+            group_info: dict[str, tuple[str, str]] = {}
+            user_sam_by_id: dict[str, str] = {}
+            for node_id, node_data in (nodes or {}).items():
+                if not isinstance(node_data, dict):
+                    continue
+                props = node_data.get("properties", {}) or {}
+                kind = node_data.get("kind")
+                if kind == "Group":
+                    group_sid = props.get("objectid", "") or node_data.get("objectId", "") or ""
+                    group_name = props.get("name", "") or node_data.get("label", "") or ""
+                    if group_sid:
+                        group_info[str(node_id)] = (group_sid, group_name)
+                elif kind == "User":
+                    sam = (props.get("samaccountname") or "").lower()
+                    if not sam:
+                        label = node_data.get("label", "") or ""
+                        sam = label.split("@")[0].lower()
+                    if sam:
+                        user_sam_by_id[str(node_id)] = sam
 
-                if "data" in data and "nodes" in data["data"]:
-                    nodes = data["data"]["nodes"]
-                    for _, node_data in nodes.items():
-                        if node_data.get("kind") == "Group":
-                            properties = node_data.get("properties", {}) or {}
-                            objectid = properties.get("objectid", "") or ""
-                            name = properties.get("name", "") or ""
+            for edge in edges or []:
+                if not isinstance(edge, dict):
+                    continue
+                if edge.get("kind") != "MemberOf" and edge.get("label") != "MemberOf":
+                    continue
+                sam = user_sam_by_id.get(str(edge.get("source", "")))
+                group = group_info.get(str(edge.get("target", "")))
+                if not sam or not group:
+                    continue
+                sids, names = result.setdefault(sam, ([], []))
+                if group[0] not in sids:
+                    sids.append(group[0])
+                    names.append(group[1])
 
-                            if objectid:
-                                group_sids.append(objectid)
-                                group_names.append(name)
+            # Path/segment response format fallback
+            records = (
+                data_section
+                if isinstance(data_section, list)
+                else data_section.get("data", []) if isinstance(data_section, dict) else []
+            )
+            for item in records or []:
+                if not isinstance(item, dict) or "segments" not in item:
+                    continue
+                sam = None
+                for segment in item.get("segments", []) or []:
+                    for role in ("start", "end"):
+                        candidate = segment.get(role, {}) or {}
+                        labels = candidate.get("labels") or []
+                        props = candidate.get("properties", {}) or {}
+                        if "User" in labels and sam is None:
+                            value = (props.get("samaccountname") or "").lower()
+                            if not value:
+                                label = candidate.get("label", "") or ""
+                                value = label.split("@")[0].lower()
+                            if value:
+                                sam = value
+                                result.setdefault(sam, ([], []))
+                        if "Group" in labels and sam:
+                            group_sid = props.get("objectid") or candidate.get("objectId") or ""
+                            group_name = props.get("name") or candidate.get("label") or ""
+                            if group_sid:
+                                sids, names = result[sam]
+                                if group_sid not in sids:
+                                    sids.append(group_sid)
+                                    names.append(group_name)
 
-                return group_sids, group_names
-            else:
-                return [], []
+            # Single-user queries may return only Group nodes (no edges/segments).
+            if len(unique) == 1:
+                sids, names = result[unique[0]]
+                if not sids:
+                    for node_data in (nodes or {}).values():
+                        if not isinstance(node_data, dict) or node_data.get("kind") != "Group":
+                            continue
+                        props = node_data.get("properties", {}) or {}
+                        group_sid = props.get("objectid", "") or node_data.get("objectId", "") or ""
+                        group_name = props.get("name", "") or node_data.get("label", "") or ""
+                        if group_sid and group_sid not in sids:
+                            sids.append(group_sid)
+                            names.append(group_name)
+            return result
 
         except Exception:
+            return result
+
+    def _get_user_groups_bhce(self, username: str) -> tuple:
+        """Get group memberships for a user in BHCE (cached, batched query)."""
+        if not username:
             return [], []
+        cache = getattr(self, "_user_groups_cache", None)
+        if cache is None:
+            cache = self._user_groups_cache = {}
+        key = username.lower()
+        if key not in cache:
+            cache[key] = self._get_users_groups_bhce([username]).get(key, ([], []))
+        return cache[key]
 
     def _process_bhce_user(self, user_data: dict, users_found: set):
         """Process a user from BHCE format and add to users_data"""
@@ -530,85 +632,6 @@ class BloodHoundConnector:
             warn(f"Error querying user '{upn}': {e}")
             return None
 
-    def get_user_properties(self, identifier: str) -> dict[str, Any] | None:
-        """
-        Query BloodHound for a user's properties by SID or UPN.
-
-        IMPORTANT: Always prefer SID lookups to avoid cross-domain ambiguity.
-        sAMAccountName is NOT unique across domains - only SIDs are!
-
-        This is used for on-demand lookups of user properties like pwdLastSet
-        for users not in the pre-loaded high-value data.
-
-        Args:
-            identifier: User identifier - can be:
-                - SID (e.g., "S-1-5-21-123-456-789-1001") - PREFERRED
-                - UPN (e.g., "admin@CORP.LOCAL") - unique across domains
-                - DOMAIN\\user format - will be converted to UPN if possible
-
-        Returns:
-            Dict with user properties including 'pwdlastset', 'lastlogon', 'sid', etc.
-            or None if user not found
-        """
-        return self._get_user_properties_bhce(identifier)
-
-    def _get_user_properties_bhce(self, identifier: str) -> dict[str, Any] | None:
-        """Get user properties from BloodHound CE API.
-
-        Queries by SID (objectId) when possible, falls back to UPN (name).
-        NEVER queries by sAMAccountName alone due to cross-domain ambiguity.
-        """
-        try:
-            # Determine query type based on identifier format
-            identifier = identifier.strip()
-
-            if identifier.upper().startswith("S-1-5-"):
-                # SID lookup - PREFERRED (globally unique)
-                query = f"MATCH (u:User) WHERE u.objectid = '{identifier.upper()}' RETURN u"
-                debug(f"Querying BloodHound by SID: {identifier}")
-            elif "@" in identifier:
-                # UPN lookup - also unique (user@DOMAIN.FQDN)
-                query = f"MATCH (u:User) WHERE toLower(u.name) = '{identifier.lower()}' RETURN u"
-                debug(f"Querying BloodHound by UPN: {identifier}")
-            elif "\\" in identifier:
-                # DOMAIN\user format - need to convert to query both domain and sam
-                # This is less reliable but better than sam alone
-                parts = identifier.split("\\", 1)
-                domain_part = parts[0].upper()
-                user_part = parts[1].lower()
-                # Query by both domain and samaccountname to reduce ambiguity
-                query = f"MATCH (u:User) WHERE toLower(u.samaccountname) = '{user_part}' AND toUpper(u.domain) CONTAINS '{domain_part}' RETURN u"
-                debug(f"Querying BloodHound by domain+sam: {identifier}")
-            else:
-                # Plain username - DANGEROUS, may match multiple domains!
-                # Log a warning but try anyway
-                debug(f"WARNING: Querying by sAMAccountName alone is ambiguous: {identifier}")
-                query = f"MATCH (u:User) WHERE toLower(u.samaccountname) = '{identifier.lower()}' RETURN u LIMIT 1"
-
-            data = self.run_cypher_query(query)
-
-            if data:
-                nodes = _bhce_nodes(data)
-
-                if nodes:
-                    node_data = _first_node(nodes)
-                    properties = node_data.get("properties", {})
-
-                    return {
-                        "samaccountname": properties.get("samaccountname", ""),
-                        "sid": node_data.get("objectId", ""),
-                        "pwdlastset": properties.get("pwdlastset"),
-                        "lastlogon": properties.get("lastlogon"),
-                        "admincount": properties.get("admincount", False),
-                        "enabled": properties.get("enabled", True),
-                        "domain": properties.get("domain", ""),
-                    }
-            return None
-
-        except Exception as e:
-            debug(f"Error querying user properties for '{identifier}': {e}")
-            return None
-
     def get_user_gmsa_status(self, username: str) -> dict[str, Any] | None:
         """
         Query BloodHound for user's gMSA/MSA status.
@@ -735,10 +758,23 @@ class BloodHoundConnector:
             Dict with 'name' (full UPN), 'objectid' (SID), 'node_id', 'domain_fqdn', and 'error_reason',
             or None if not found (with error_reason indicating what failed)
         """
+        cache = getattr(self, "_cross_domain_cache", None)
+        if cache is None:
+            cache = self._cross_domain_cache = {}
+        cache_key = (netbios_domain.upper(), username.upper())
+        if cache_key in cache:
+            return cache[cache_key]
+
         # Step 1: Resolve domain
+        result: dict[str, str | None]
         domain_info = self.query_domain_by_netbios(netbios_domain)
         if not domain_info:
-            return {"error_reason": "domain_not_found", "domain": netbios_domain}
+            result = {
+                "error_reason": "domain_not_found",
+                "domain": netbios_domain,
+            }
+            cache[cache_key] = result
+            return result
 
         domain_fqdn = domain_info["name"]
 
@@ -747,16 +783,18 @@ class BloodHoundConnector:
         user_info = self.query_user_by_upn(upn)
 
         if not user_info:
-            return {
+            result = {
                 "error_reason": "user_not_found",
                 "domain": netbios_domain,
                 "domain_fqdn": domain_fqdn,
                 "username": username,
                 "upn": upn,
             }
+            cache[cache_key] = result
+            return result
 
         # Step 3: Return combined info
-        return {
+        result = {
             "name": user_info["name"],
             "objectid": user_info["objectid"],
             "node_id": user_info["node_id"],
@@ -764,6 +802,8 @@ class BloodHoundConnector:
             "domain_sid": domain_info["objectid"],
             "error_reason": None,  # Success
         }
+        cache[cache_key] = result
+        return result
 
     def get_users_data(self) -> dict[str, Any]:
         """Get the retrieved users data"""
@@ -802,45 +842,32 @@ def connect_bloodhound(args) -> tuple[dict[str, Any] | None, BloodHoundConnector
         return None, None
 
     # Normalize the connector URI (preserves scheme and adds port if missing)
-    from ..output.bloodhound import normalize_bloodhound_connector
+    from ..output.bloodhound import _try_with_protocol_fallback, normalize_bloodhound_connector
 
     connector_uri = normalize_bloodhound_connector(args.bh_connector)
     good(f"Connecting to BHCE BloodHound at {connector_uri}...")
 
     def _make_connector(uri: str) -> BloodHoundConnector:
+        bh_timeout = getattr(args, "bh_timeout", None)
         return BloodHoundConnector(
-            bh_type="bhce",
             ip=uri,  # Full URI with scheme and port
             username=args.bh_user,
             password=args.bh_password,
             api_key=getattr(args, "bh_api_key", None),
             api_key_id=getattr(args, "bh_api_key_id", None),
-            timeout=getattr(args, "bh_timeout", 120),
+            timeout=bh_timeout if bh_timeout is not None else 120,
         )
 
-    connector = _make_connector(connector_uri)
-    if connector.connect_and_query():
+    def _connect(uri: str) -> BloodHoundConnector | None:
+        candidate = _make_connector(uri)
+        return candidate if candidate.connect_and_query() else None
+
+    connector = _try_with_protocol_fallback(connector_uri, _connect)
+    if connector:
         users_data = connector.get_users_data()
         if args.bh_save:
             connector.save_to_file(args.bh_save)
         return users_data, connector
-
-    # Connection failed - try alternate protocol (http <-> https)
-    from ..output.bloodhound import _get_alternate_protocol_uri
-
-    alt_uri = _get_alternate_protocol_uri(connector_uri)
-    if alt_uri:
-        original_scheme = "https" if connector_uri.startswith("https://") else "http"
-        alt_scheme = "http" if original_scheme == "https" else "https"
-        warn(f"Connection failed with {original_scheme}://, trying {alt_scheme}://...")
-
-        connector = _make_connector(alt_uri)
-        if connector.connect_and_query():
-            status(f"[+] Successfully connected using {alt_scheme}://")
-            users_data = connector.get_users_data()
-            if args.bh_save:
-                connector.save_to_file(args.bh_save)
-            return users_data, connector
 
     warn("BloodHound connection failed - continuing without high-value data")
     return None, None

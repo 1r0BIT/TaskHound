@@ -89,7 +89,7 @@ def print_laps_summary(
         "not_found": "No password in cache",
         "auth_failed": "Auth failed",
         "remote_uac": "Remote UAC blocked",
-        "encrypted": "Encrypted (unsupported)",
+        "encrypted": "Encrypted (failed)",
     }
 
     for ftype, count in failure_counts.items():

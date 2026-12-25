@@ -48,6 +48,163 @@ def _write_extension_schema(output_path: Path) -> None:
         warn(f"Could not write extension schema to {schema_path}: {e}")
 
 
+def _to_dicts(items: list[Any]) -> list[dict[str, Any]]:
+    """Convert TaskRow/ServiceRow objects (or plain dicts) into dicts."""
+    return [item.to_dict() if hasattr(item, "to_dict") else item for item in items]
+
+
+def _collect_principals(
+    rows: list[dict[str, Any]],
+    principal_field: str,
+    bh_connector,
+    netbios_name: str | None,
+    *,
+    skip_unknown_host: bool = False,
+) -> tuple[set[str], set[str]]:
+    """Collect unique computer hostnames and normalized user principals from rows."""
+    computer_names: set[str] = set()
+    user_names: set[str] = set()
+    for row in rows:
+        hostname = (row.get("host") or "").strip().upper()
+        if hostname and not (skip_unknown_host and hostname == "UNKNOWN_HOST"):
+            computer_names.add(hostname)
+
+        principal = (row.get(principal_field) or "").strip()
+        if principal:
+            fqdn_domain = extract_domain_from_fqdn(hostname)
+            principal_id = _create_principal_id(
+                principal, fqdn_domain, row, bh_connector, local_netbios=netbios_name
+            )
+            if principal_id:
+                user_names.add(principal_id)
+    return computer_names, user_names
+
+
+def _resolve_principals(
+    computer_names: set[str],
+    user_names: set[str],
+    bh_connector,
+    ldap_config: dict | None,
+    computer_sids: dict[str, str] | None,
+) -> tuple[dict[str, tuple | None], dict[str, tuple | None]]:
+    """Resolve collected principal names to BloodHound node IDs/objectIds."""
+    if not bh_connector:
+        return {}, {}
+    return resolve_object_ids_chunked(
+        computer_names,
+        user_names,
+        bh_connector,
+        ldap_config,
+        computer_sids=computer_sids,
+    )
+
+
+def _add_placeholder_nodes(
+    graph: OpenGraph,
+    computer_names: set[str],
+    user_names: set[str],
+    computer_map: dict[str, tuple | None],
+    user_map: dict[str, tuple | None],
+    allow_orphans: bool,
+) -> None:
+    """Add Computer/User placeholder nodes so every edge endpoint exists in the graph."""
+    for names, node_map, kind in (
+        (computer_names, computer_map, "Computer"),
+        (user_names, user_map, "User"),
+    ):
+        for name in names:
+            node_info = node_map.get(name)
+            sid = node_info[1] if node_info and len(node_info) > 1 else None
+            resolved_name = node_info[2] if node_info and len(node_info) > 2 else None
+            if sid:
+                graph.add_node(
+                    Node(id=sid, kinds=[kind, "Base"], properties=Properties(name=resolved_name or name))
+                )
+                debug(f"Added placeholder node for {kind}: {resolved_name or name} ({sid})")
+            elif allow_orphans:
+                graph.add_node(
+                    Node(id=name, kinds=[kind, "Base"], properties=Properties(name=name))
+                )
+                debug(f"Added orphaned placeholder node for {kind}: {name}")
+
+
+def _build_graph(
+    graph: OpenGraph,
+    rows: list[dict[str, Any]],
+    *,
+    node_builder,
+    edge_builder,
+    bh_connector,
+    computer_map: dict[str, tuple | None],
+    user_map: dict[str, tuple | None],
+    allow_orphans: bool,
+    netbios_name: str | None,
+    item_label: str,
+    item_name_field: str,
+) -> dict[str, int]:
+    """Add nodes and edges for each row, collecting skipped-edge counts."""
+    skipped_counts = {"computers": 0, "users": 0}
+    for row in rows:
+        try:
+            graph.add_node(node_builder(row))
+            edges, skipped = edge_builder(
+                row,
+                computer_map,
+                user_map,
+                bh_connector,
+                allow_orphans,
+                netbios_name=netbios_name,
+            )
+            for edge in edges:
+                graph.add_edge(edge)
+
+            skipped_counts["computers"] += skipped["computers"]
+            skipped_counts["users"] += skipped["users"]
+        except ValueError as e:
+            debug(f"Skipping invalid {item_label}: {e}")
+        except Exception as e:
+            warn(f"Error processing {item_label} {row.get(item_name_field, 'unknown')}: {e}")
+            import traceback
+            debug(traceback.format_exc())
+    return skipped_counts
+
+
+def _write_graph_json(
+    graph: OpenGraph,
+    output_dir: str,
+    filename: str,
+    graph_label: str,
+    raw_data: list[Any] | None = None,
+) -> str | None:
+    """Write graph JSON + extension schema (and optional raw data) to output_dir."""
+    output_path = Path(output_dir)
+    output_path.mkdir(parents=True, exist_ok=True)
+
+    json_path = output_path / filename
+    info(f"Writing {graph_label} data to {json_path}...")
+    try:
+        with open(json_path, "w", encoding="utf-8") as f:
+            json.dump(graph.export_to_dict(), f, indent=2)
+
+        status(f"[+] {graph_label} generated. {len(graph.nodes)} nodes and {len(graph.edges)} edges")
+
+        # Drop the extension schema alongside the data for manual UI install
+        _write_extension_schema(output_path)
+
+        if raw_data is not None:
+            data_path = output_path / "taskhound_data.json"
+            with open(data_path, "w", encoding="utf-8") as f:
+                json.dump(raw_data, f, indent=2, default=str)
+            debug(f"Wrote raw task data to {data_path}")
+
+        return str(json_path)
+    except Exception as e:
+        error(f"Failed to write {graph_label} files: {e}")
+        import traceback
+        debug(traceback.format_exc())
+        return None
+
+
 def generate_opengraph_files(
     output_dir: str,
     tasks: list[dict | TaskRow],
@@ -75,163 +232,53 @@ def generate_opengraph_files(
     :param computer_sids: Optional mapping of FQDN→SID from SMB connections (preferred!)
     :param netbios_name: NetBIOS domain name (e.g., "CONTOSO") - used for accurate domain comparison
     """
-    # Convert TaskRow objects to dicts if needed
-    task_dicts: list[dict[str, Any]] = []
-    for t in tasks:
-        if isinstance(t, TaskRow):
-            task_dicts.append(t.to_dict())
-        else:
-            task_dicts.append(t)
-
-    # Filter out failure rows (e.g. failed SMB connections)
+    # Convert TaskRow objects to dicts if needed, then drop failure rows
+    task_dicts = _to_dicts(tasks)
     valid_tasks = [t for t in task_dicts if t.get("type") != "FAILURE"]
 
     info(f"Generating OpenGraph data for {len(valid_tasks)} tasks...")
-
     if not valid_tasks:
         warn("No valid tasks provided for OpenGraph generation - creating empty graph")
 
-    # Initialize OpenGraph container
     graph = OpenGraph(source_kind=SOURCE_KIND)
 
-    # 1. Collect unique names for resolution
-    computer_names: set[str] = set()
-    user_names: set[str] = set()
-
-
+    # 1. Collect unique principals for resolution
     info("Collecting unique principals for resolution...")
-    for task in valid_tasks:
-        # Add computer hostname (FQDN)
-        hostname = (task.get("host") or "").strip().upper()
-        if hostname and hostname != "UNKNOWN_HOST":
-            computer_names.add(hostname)
-
-        # Add RunAs user
-        runas = (task.get("runas") or "").strip()
-        if runas and runas != "N/A":
-            # Use helper to normalize principal ID
-            fqdn_domain = extract_domain_from_fqdn(hostname)
-            principal_id = _create_principal_id(runas, fqdn_domain, task, bh_connector, local_netbios=netbios_name)
-            if principal_id:
-                user_names.add(principal_id)
-
+    computer_names, user_names = _collect_principals(
+        valid_tasks, "runas", bh_connector, netbios_name, skip_unknown_host=True
+    )
     info(f"Found {len(computer_names)} unique computers and {len(user_names)} unique users")
 
     # 2. Resolve names to IDs if connector is available
-    computer_map: dict[str, tuple | None] = {}
-    user_map: dict[str, tuple | None] = {}
-
     if bh_connector:
         info("Resolving Principals...")
-        computer_map, user_map = resolve_object_ids_chunked(
-            computer_names,
-            user_names,
-            bh_connector,
-            ldap_config,
-            computer_sids=computer_sids
-        )
     else:
         warn("No BloodHound connector available - skipping ID resolution (using name matching only)")
         warn("Note: Name matching is less reliable and may create duplicate nodes")
+    computer_map, user_map = _resolve_principals(
+        computer_names, user_names, bh_connector, ldap_config, computer_sids
+    )
 
-    # 2.5 Add Placeholder Nodes for Principals
-    # bhopengraph requires that start/end nodes of an edge exist in the graph object.
-    # We must add placeholder nodes for all Computers and Users referenced in the edges.
+    # 2.5 Add placeholder nodes so every edge endpoint exists in the graph
     info("Adding placeholder nodes for principals...")
-
-    # Add Computer Nodes
-    for name in computer_names:
-        sid = None
-        resolved_name = None
-        node_info = computer_map.get(name)
-        if node_info:
-             _, sid, *rest = node_info
-             if rest:
-                 resolved_name = rest[0]
-
-        if sid:
-            # We have a SID - use it as ID (matches builder.py logic)
-            # Note: 'objectid' is reserved in BH v8.9.0+; identity is carried by id=.
-            node = Node(
-                id=sid,
-                kinds=["Computer", "Base"],
-                properties=Properties(name=resolved_name or name)
-            )
-            graph.add_node(node)
-            debug(f"Added placeholder node for Computer: {resolved_name or name} ({sid})")
-        elif allow_orphans:
-            # No SID, but orphans allowed - use Name as ID
-            node = Node(
-                id=name,
-                kinds=["Computer", "Base"],
-                properties=Properties(name=name)
-            )
-            graph.add_node(node)
-            debug(f"Added orphaned placeholder node for Computer: {name}")
-
-    # Add User Nodes
-    for name in user_names:
-        sid = None
-        resolved_name = None
-        node_info = user_map.get(name)
-        if node_info:
-             _, sid, *rest = node_info
-             if rest:
-                 resolved_name = rest[0]
-
-        if sid:
-            node = Node(
-                id=sid,
-                kinds=["User", "Base"],
-                properties=Properties(name=resolved_name or name)
-            )
-            graph.add_node(node)
-            debug(f"Added placeholder node for User: {resolved_name or name} ({sid})")
-        elif allow_orphans:
-            node = Node(
-                id=name,
-                kinds=["User", "Base"],
-                properties=Properties(name=name)
-            )
-            graph.add_node(node)
-            debug(f"Added orphaned placeholder node for User: {name}")
+    _add_placeholder_nodes(graph, computer_names, user_names, computer_map, user_map, allow_orphans)
 
     # 3. Build Graph
     info("Building graph nodes and edges...")
-    skipped_counts = {"computers": 0, "users": 0}
+    skipped_counts = _build_graph(
+        graph,
+        valid_tasks,
+        node_builder=_create_task_node,
+        edge_builder=_create_relationship_edges,
+        bh_connector=bh_connector,
+        computer_map=computer_map,
+        user_map=user_map,
+        allow_orphans=allow_orphans,
+        netbios_name=netbios_name,
+        item_label="task",
+        item_name_field="path",
+    )
 
-    for task in valid_tasks:
-        try:
-            # Create Task Node
-            task_node = _create_task_node(task)
-            graph.add_node(task_node)
-
-            # Create Edges
-            edges, skipped = _create_relationship_edges(
-                task,
-                computer_map,
-                user_map,
-                bh_connector,
-                allow_orphans,
-                netbios_name=netbios_name,
-            )
-
-            for edge in edges:
-                graph.add_edge(edge)
-
-            skipped_counts["computers"] += skipped["computers"]
-            skipped_counts["users"] += skipped["users"]
-
-        except ValueError as e:
-            debug(f"Skipping invalid task: {e}")
-            continue
-        except Exception as e:
-            warn(f"Error processing task {task.get('path', 'unknown')}: {e}")
-            import traceback
-            debug(traceback.format_exc())
-            continue
-
-    # Report skipped edges
     if skipped_counts["computers"] > 0 or skipped_counts["users"] > 0:
         warn("Skipped edges due to missing BloodHound nodes:")
         if skipped_counts["computers"] > 0:
@@ -240,40 +287,10 @@ def generate_opengraph_files(
             warn(f"  - {skipped_counts['users']} RunsAs edges skipped because User node was missing")
         warn("  (Use --allow-orphans to create these edges anyway)")
 
-    # 4. Write Output
-    output_path = Path(output_dir)
-    output_path.mkdir(parents=True, exist_ok=True)
-
-    # Write standard OpenGraph JSON
-    json_path = output_path / "taskhound_opengraph.json"
-    info(f"Writing OpenGraph data to {json_path}...")
-
-    try:
-        # bhopengraph handles the JSON serialization structure
-        with open(json_path, 'w', encoding='utf-8') as f:
-            # Get the dictionary representation
-            graph_dict = graph.export_to_dict()
-            # Write with indentation for readability
-            json.dump(graph_dict, f, indent=2)
-
-        status(f"[+] OpenGraph json generated. {len(graph.nodes)} nodes and {len(graph.edges)} edges")
-
-        # Drop the extension schema alongside the data for manual UI install
-        _write_extension_schema(output_path)
-
-        # Also write raw data for debugging/manual import
-        data_path = output_path / "taskhound_data.json"
-        with open(data_path, 'w', encoding='utf-8') as f:
-            json.dump(tasks, f, indent=2, default=str)
-        debug(f"Wrote raw task data to {data_path}")
-
-        return str(json_path)
-
-    except Exception as e:
-        error(f"Failed to write OpenGraph files: {e}")
-        import traceback
-        debug(traceback.format_exc())
-        return None
+    # 4. Write output (+ raw data for debugging/manual import)
+    return _write_graph_json(
+        graph, output_dir, "taskhound_opengraph.json", "OpenGraph", raw_data=tasks
+    )
 
 
 def generate_service_opengraph_files(
@@ -301,115 +318,46 @@ def generate_service_opengraph_files(
     :param computer_sids: FQDN→SID mapping from SMB connections
     :param netbios_name: NetBIOS domain name
     """
-    svc_dicts: list[dict[str, Any]] = []
-    for s in services:
-        if isinstance(s, ServiceRow):
-            svc_dicts.append(s.to_dict())
-        else:
-            svc_dicts.append(s)
-
+    svc_dicts = _to_dicts(services)
     valid_services = [s for s in svc_dicts if s.get("type") not in ("FAILURE", "SKIPPED")]
 
     info(f"Generating service OpenGraph data for {len(valid_services)} services...")
-
     if not valid_services:
         warn("No valid services for OpenGraph generation")
         return None
 
     graph = OpenGraph(source_kind=SOURCE_KIND)
 
-    # Collect unique names for resolution
-    computer_names: set[str] = set()
-    user_names: set[str] = set()
-
-
-    for svc in valid_services:
-        hostname = (svc.get("host") or "").strip().upper()
-        if hostname:
-            computer_names.add(hostname)
-
-        start_name = (svc.get("start_name") or "").strip()
-        if start_name:
-            fqdn_domain = extract_domain_from_fqdn(hostname)
-            principal_id = _create_principal_id(start_name, fqdn_domain, svc, bh_connector, local_netbios=netbios_name)
-            if principal_id:
-                user_names.add(principal_id)
-
-    # Resolve names to IDs
-    computer_map: dict[str, tuple | None] = {}
-    user_map: dict[str, tuple | None] = {}
+    # Collect unique principals for resolution
+    computer_names, user_names = _collect_principals(
+        valid_services, "start_name", bh_connector, netbios_name
+    )
 
     if bh_connector:
         info("Resolving service principals...")
-        computer_map, user_map = resolve_object_ids_chunked(
-            computer_names, user_names, bh_connector, ldap_config,
-            computer_sids=computer_sids,
-        )
+    computer_map, user_map = _resolve_principals(
+        computer_names, user_names, bh_connector, ldap_config, computer_sids
+    )
 
-    # Add placeholder nodes for principals
-    for name in computer_names:
-        node_info = computer_map.get(name)
-        sid = node_info[1] if node_info and len(node_info) > 1 else None
-        resolved_name = node_info[2] if node_info and len(node_info) > 2 else None
-        if sid:
-            graph.add_node(Node(id=sid, kinds=["Computer", "Base"], properties=Properties(name=resolved_name or name)))
-        elif allow_orphans:
-            graph.add_node(Node(id=name, kinds=["Computer", "Base"], properties=Properties(name=name)))
+    _add_placeholder_nodes(graph, computer_names, user_names, computer_map, user_map, allow_orphans)
 
-    for name in user_names:
-        node_info = user_map.get(name)
-        sid = node_info[1] if node_info and len(node_info) > 1 else None
-        resolved_name = node_info[2] if node_info and len(node_info) > 2 else None
-        if sid:
-            graph.add_node(Node(id=sid, kinds=["User", "Base"], properties=Properties(name=resolved_name or name)))
-        elif allow_orphans:
-            graph.add_node(Node(id=name, kinds=["User", "Base"], properties=Properties(name=name)))
-
-    # Build service nodes and edges
-    skipped_counts = {"computers": 0, "users": 0}
-
-    for svc in valid_services:
-        try:
-            svc_node = _create_service_node(svc)
-            graph.add_node(svc_node)
-
-            edges, skipped = _create_service_edges(
-                svc, computer_map, user_map, bh_connector, allow_orphans,
-                netbios_name=netbios_name,
-            )
-            for edge in edges:
-                graph.add_edge(edge)
-
-            skipped_counts["computers"] += skipped["computers"]
-            skipped_counts["users"] += skipped["users"]
-
-        except ValueError as e:
-            debug(f"Skipping invalid service: {e}")
-        except Exception as e:
-            warn(f"Error processing service {svc.get('service_name', 'unknown')}: {e}")
+    skipped_counts = _build_graph(
+        graph,
+        valid_services,
+        node_builder=_create_service_node,
+        edge_builder=_create_service_edges,
+        bh_connector=bh_connector,
+        computer_map=computer_map,
+        user_map=user_map,
+        allow_orphans=allow_orphans,
+        netbios_name=netbios_name,
+        item_label="service",
+        item_name_field="service_name",
+    )
 
     if skipped_counts["computers"] > 0 or skipped_counts["users"] > 0:
         warn(f"Skipped service edges: {skipped_counts['computers']} computer, {skipped_counts['users']} user (use --bh-allow-orphans)")
 
-    # Write output
-    output_path = Path(output_dir)
-    output_path.mkdir(parents=True, exist_ok=True)
-
-    json_path = output_path / "taskhound_services_opengraph.json"
-    info(f"Writing service OpenGraph data to {json_path}...")
-
-    try:
-        with open(json_path, "w", encoding="utf-8") as f:
-            graph_dict = graph.export_to_dict()
-            json.dump(graph_dict, f, indent=2)
-
-        status(f"[+] Service OpenGraph generated. {len(graph.nodes)} nodes and {len(graph.edges)} edges")
-
-        # Drop the extension schema alongside the data for manual UI install
-        _write_extension_schema(output_path)
-
-        return str(json_path)
-
-    except Exception as e:
-        error(f"Failed to write service OpenGraph files: {e}")
-        return None
+    return _write_graph_json(
+        graph, output_dir, "taskhound_services_opengraph.json", "service OpenGraph"
+    )

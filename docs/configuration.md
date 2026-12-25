@@ -4,14 +4,20 @@ Typing the same 15 flags every time gets old fast. TaskHound supports TOML confi
 
 ## Config File Locations
 
-TaskHound looks for config files in this order:
+TaskHound looks for a config file in this order and loads the first one that exists:
 
-1. `taskhound.toml` in the current working directory
-2. `~/.config/taskhound/taskhound.toml`
+1. `./taskhound.toml` in the current working directory
+2. `./config/taskhound.toml`
+3. `~/.config/taskhound/taskhound.toml`
 
-CLI arguments override config file values. Always. Environment variables sit in between. The full precedence:
+Only one file is loaded; files are not merged. Config values supply defaults for
+flags you don't pass on the command line:
 
-**CLI args > Environment variables > Local config > User config > Defaults**
+**CLI args > Config file > Built-in defaults**
+
+There is no generic environment-variable layer and no `${VAR}` interpolation in config
+values. Only a few dedicated environment variables are read by the tool itself, such as
+`KRB5CCNAME` (Kerberos) and `DEBUG` / `TASKHOUND_DEBUG` (debug logging).
 
 ## Example Config
 
@@ -19,18 +25,18 @@ CLI arguments override config file values. Always. Environment variables sit in 
 [authentication]
 username = "cloud.strife"
 domain = "SHINRA.LOCAL"
-# password = "Buster$word97!"  # Works but consider env vars for secrets
+# password = "Buster$word97!"  # Stored in plaintext; keep this file private
 
 [target]
 dc_ip = "10.0.0.1"
 threads = 10
-timeout = 30
+timeout = 30  # connection timeout in seconds (default: 5)
 
 [bloodhound]
 live = true
 connector = "http://127.0.0.1:8080"
-api_key = "${BH_API_KEY}"          # Env var expansion
-api_key_id = "${BH_API_KEY_ID}"    # Env var expansion
+api_key = "YOUR_API_KEY"           # Secret key value
+api_key_id = "YOUR_KEY_ID"         # Key ID
 
 [bloodhound.opengraph]
 mode = "upload"   # off | generate | upload
@@ -44,27 +50,14 @@ ttl = 86400  # 24 hours
 
 See `config/taskhound.toml.example` in the repo for every available option with comments. There are more knobs than you'll probably ever need.
 
-## Environment Variables for Secrets
+## Secrets in Config Files
 
-Putting passwords in config files is a bad look. Config values that start with `${` and end with `}` are expanded from environment variables:
-
-```toml
-[authentication]
-password = "${TH_PASSWORD}"
-
-[bloodhound]
-api_key = "${BH_API_KEY}"
-api_key_id = "${BH_API_KEY_ID}"
-```
-
-```bash
-export TH_PASSWORD='Buster$word97!'
-export BH_API_KEY='your-api-key'
-export BH_API_KEY_ID='your-key-id'
-taskhound -t reactor01.shinra.local   # Everything else from config
-```
-
-This is marginally better than plaintext in a file. Not great, but better. For proper secret management you're on your own.
+Config values are taken literally: `${VAR}` or `$VAR` syntax is **not** expanded, `~` is
+not expanded in path values, and there is no environment-variable override layer. A
+password or API key placed in `taskhound.toml` is stored in plaintext, so restrict the
+file's permissions (for example `chmod 600`) and keep it out of version control. To avoid
+writing secrets to disk at all, pass them on the command line (for example `-p`,
+`--bh-api-key`, `--bh-api-key-id`) instead.
 
 ## Sections Reference
 

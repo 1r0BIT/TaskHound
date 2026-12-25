@@ -346,6 +346,23 @@ class TestEnumerateComputersFromBloodhound:
         assert computers == []
 
     @patch('taskhound.utils.bh_api.requests.post')
+    def test_returns_empty_list_on_404(self, mock_post):
+        """BHCE returns 404 for Cypher queries with no matching nodes"""
+        from taskhound.utils.bh_api import enumerate_computers_from_bloodhound
+
+        mock_response = MagicMock()
+        mock_response.status_code = 404
+        mock_post.return_value = mock_response
+
+        computers = enumerate_computers_from_bloodhound(
+            base_url="http://localhost:8080",
+            token="test_token",
+        )
+
+        assert computers == []
+        mock_response.raise_for_status.assert_not_called()
+
+    @patch('taskhound.utils.bh_api.requests.post')
     def test_raises_on_invalid_response(self, mock_post):
         """Should raise ValueError on invalid response"""
         from taskhound.utils.bh_api import enumerate_computers_from_bloodhound

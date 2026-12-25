@@ -499,32 +499,6 @@ class CacheManager:
             self.session[session_key] = target
             return (True, None)
 
-    def print_stats(self):
-        """Print cache performance statistics."""
-        total_requests = self.stats["session_hits"] + self.stats["session_misses"]
-
-        if total_requests == 0:
-            info("Cache: No requests made")
-            return
-
-        session_hit_rate = (self.stats["session_hits"] / total_requests) * 100
-        persistent_hit_rate = (self.stats["persistent_hits"] / total_requests) * 100
-
-        info("Cache Statistics:")
-        info(f"  Session hits: {self.stats['session_hits']} ({session_hit_rate:.1f}%)")
-        info(f"  Persistent hits: {self.stats['persistent_hits']} ({persistent_hit_rate:.1f}%)")
-        info(f"  Misses: {self.stats['persistent_misses']}")
-        info(f"  Expired: {self.stats['expired']}")
-
-        conn = self._get_conn()
-        if conn:
-            try:
-                cursor = conn.execute("SELECT COUNT(*) FROM cache")
-                total_cached = cursor.fetchone()[0]
-                info(f"  Persistent cache size: {total_cached} entries")
-            except (sqlite3.Error, TypeError):
-                pass  # Database query failed
-
 
 # Global cache instance
 _cache: CacheManager | None = None

@@ -10,6 +10,7 @@ from datetime import datetime
 from typing import TYPE_CHECKING, Any
 
 from .resolver import looks_like_domain_user
+from .resolver.constants import LOCAL_DOMAIN_MARKERS
 from .utils.logging import warn
 
 if TYPE_CHECKING:
@@ -17,6 +18,7 @@ if TYPE_CHECKING:
     from .models.task import TaskRow
 
 from .models.task import TaskType
+from .parsers.highvalue import normalize_account
 
 
 @dataclass
@@ -67,6 +69,7 @@ def _analyze_password_age(
     meta: dict,
     rel_path: str,
     pwd_cache: PwdLastSetCache | None = None,
+    resolved_account: str | None = None,
 ) -> str | None:
     """
     Analyze password age for DPAPI dump viability.
@@ -102,10 +105,9 @@ def _analyze_password_age(
         try:
             from .parsers.highvalue import _analyze_password_freshness
 
-            # Normalize username for lookup
-            norm_user = runas.split("\\")[-1].lower() if "\\" in runas else runas.lower()
-
-            pwd_last_set = pwd_cache.get(norm_user)
+            # Normalize username for lookup (SID -> resolved account, strip DOMAIN\/UPN)
+            norm_user = normalize_account(runas, resolved_account)
+            pwd_last_set = pwd_cache.get(norm_user) if norm_user else None
 
             if pwd_last_set:
                 risk_level, pwd_analysis = _analyze_password_freshness(task_date, pwd_last_set)
@@ -121,6 +123,34 @@ def _analyze_password_age(
 # Reason fragments (kept as module constants so task/service paths stay identical).
 _HIGHVALUE_REASON = "High Value match found (Check BloodHound Outbound Object Control for Details)"
 _BARE_MATCH_NOTE = " (matched by bare username — verify not a local account)"
+
+# Backslash qualifiers that denote a local/virtual principal rather than a domain.
+# ``.\user`` refers to the local machine; authority names are built-in local accounts.
+_LOCAL_QUALIFIER_DOMAINS = frozenset({
+    "",
+    ".",
+    "builtin",
+    "nt authority",
+    "nt service",
+    "iis apppool",
+    "localhost",
+})
+
+
+def _has_local_qualifier(account: str) -> bool:
+    r"""Return True when ``account`` is explicitly qualified as a local principal.
+
+    Covers ``.\user`` (local machine), ``NT AUTHORITY\...``, ``NT SERVICE\...``,
+    ``BUILTIN\...``, ``IIS APPPOOL\...`` and the localized authority variants in
+    ``LOCAL_DOMAIN_MARKERS``. Domain-qualified names like ``CORP\Administrator``
+    are not local, even when the bare username is a well-known local account name.
+    """
+    if not account or "\\" not in account:
+        return False
+    domain = account.split("\\", 1)[0].strip().lower()
+    if domain in _LOCAL_QUALIFIER_DOMAINS:
+        return True
+    return any(marker in domain for marker in LOCAL_DOMAIN_MARKERS)
 
 
 def _bloodhound_privilege(
@@ -139,6 +169,10 @@ def _bloodhound_privilege(
     name against domain data with a verification annotation.
     """
     from .resolver import is_bare_name, is_probably_local_bare_name
+
+    # Local accounts must never be matched against domain BloodHound data.
+    if _has_local_qualifier(account):
+        return None
 
     bare = is_bare_name(account)
     lookup = resolved_account_sid if (resolved_account_sid and bare) else account
@@ -173,16 +207,15 @@ def _ldap_tier0(
     """
     from .resolver import is_bare_name, is_probably_local_bare_name, is_sid
 
+    # Local accounts must never be matched against the domain tier0_cache.
+    if _has_local_qualifier(account):
+        return None
+
     lookup_user = account
     if is_sid(account) and resolved_account:
         lookup_user = resolved_account
 
-    if "\\" in lookup_user:
-        norm_user = lookup_user.split("\\")[-1].lower()
-    elif "@" in lookup_user:
-        norm_user = lookup_user.split("@")[0].lower()
-    else:
-        norm_user = lookup_user.lower()
+    norm_user = normalize_account(lookup_user)
 
     bare = is_bare_name(account)
     allow = (
@@ -253,23 +286,12 @@ def classify_task(
             should_include=False,
         )
 
-    # Helper to add account status indicator
-    def _add_account_status(reason: str) -> str:
-        """Add [ACCOUNT DISABLED] indicator if account is disabled in AD."""
-        if hv and hv.loaded:
-            enabled = hv.is_account_enabled(runas)
-            if enabled is False:  # Explicitly False, not None
-                return f"[ACCOUNT DISABLED] {reason}"
-        return reason
-
     # Check for Tier 0 / high-value. Priority: BloodHound data > LDAP tier0_cache.
     # A bare-name RunAs (e.g. "svc_admin" with no domain) is matched via its resolved
     # domain SID when available; see _bloodhound_privilege / _ldap_tier0.
-    priv: tuple[str, str] | None = None
-    if hv and hv.loaded:
-        priv = _bloodhound_privilege(hv, runas, resolved_runas_sid, match_bare_runas)
-    elif tier0_cache:
-        priv = _ldap_tier0(runas, tier0_cache, resolved_runas, resolved_runas_sid, match_bare_runas)
+    priv = _classify_by_privilege(
+        runas, hv, tier0_cache, resolved_runas, resolved_runas_sid, match_bare_runas
+    )
 
     if priv:
         classification, reason = priv
@@ -278,12 +300,13 @@ def classify_task(
         if has_no_saved_creds:
             reason = f"{reason} (no saved credentials — DPAPI dump not applicable; manipulation requires an interactive session)"
         else:
-            password_analysis = _analyze_password_age(hv, runas, meta, rel_path, pwd_cache)
+            password_analysis = _analyze_password_age(
+                hv, runas, meta, rel_path, pwd_cache, resolved_account=resolved_runas
+            )
 
         # Account-disabled indicator is only available from BloodHound data (the LDAP
         # tier0_cache carries no enabled/disabled state) — matches prior behavior.
-        if hv and hv.loaded:
-            reason = _add_account_status(reason)
+        reason = _add_account_status(reason, hv, runas, resolved_runas)
 
         # Update row in place
         row.type = TaskType.TIER0.value if classification == "TIER-0" else TaskType.PRIV.value
@@ -301,7 +324,9 @@ def classify_task(
     password_analysis = None
     if has_stored_creds:
         # Try BloodHound first, then pre-fetched LDAP data
-        password_analysis = _analyze_password_age(hv, runas, meta, rel_path, pwd_cache)
+        password_analysis = _analyze_password_age(
+            hv, runas, meta, rel_path, pwd_cache, resolved_account=resolved_runas
+        )
 
     # Determine if we should include this regular task
     should_include = (
@@ -326,13 +351,23 @@ def classify_task(
 # ---------------------------------------------------------------------------
 
 
-def _check_account_disabled(hv: Any, account: str) -> bool:
+def _check_account_disabled(hv: Any, account: str, resolved_account: str | None = None) -> bool:
     """Check if an account is disabled in AD via BloodHound data."""
-    if hv and hv.loaded:
-        enabled = hv.is_account_enabled(account)
-        if enabled is False:
-            return True
-    return False
+    if not hv or not hv.loaded:
+        return False
+    if _has_local_qualifier(account):
+        return False
+    enabled = hv.is_account_enabled(resolved_account or account)
+    return enabled is False
+
+
+def _add_account_status(
+    reason: str, hv: Any, account: str, resolved_account: str | None = None
+) -> str:
+    """Prefix [ACCOUNT DISABLED] when the account is disabled in AD (BloodHound)."""
+    if _check_account_disabled(hv, account, resolved_account):
+        return f"[ACCOUNT DISABLED] {reason}"
+    return reason
 
 
 def _classify_by_privilege(
@@ -373,29 +408,29 @@ def _get_password_analysis_from_cache(
     account: str,
     pwd_cache: PwdLastSetCache | None,
     hv: Any | None = None,
+    resolved_account: str | None = None,
 ) -> str | None:
     """
-    Get password age analysis for an account from cache or BloodHound.
-
-    Unlike _analyze_password_age() which needs task metadata dates,
-    this version works with accounts directly (for services).
+    Get date-independent password age analysis for an account from BloodHound
+    or the pre-fetched LDAP pwd_cache (used for services and other rows that
+    have no task creation date).
     """
     # Try BloodHound first
     if hv and hv.loaded:
-        risk_level, pwd_analysis = hv.analyze_password_age(account, None)
+        risk_level, pwd_analysis = hv.analyze_password_age_now(resolved_account or account)
         if risk_level != "UNKNOWN":
             return f"{risk_level}: {pwd_analysis}"
 
     # Fall back to LDAP pwd_cache
     if pwd_cache:
         try:
-            from .parsers.highvalue import _analyze_password_freshness
+            from .parsers.highvalue import _analyze_password_age_now
 
-            norm_user = account.split("\\")[-1].lower() if "\\" in account else account.lower()
-            pwd_last_set = pwd_cache.get(norm_user)
+            norm_user = normalize_account(account, resolved_account)
+            pwd_last_set = pwd_cache.get(norm_user) if norm_user else None
 
             if pwd_last_set:
-                risk_level, pwd_analysis = _analyze_password_freshness(None, pwd_last_set)
+                risk_level, pwd_analysis = _analyze_password_age_now(pwd_last_set)
                 if risk_level != "UNKNOWN":
                     return f"{risk_level}: {pwd_analysis}"
         except Exception:
@@ -415,8 +450,6 @@ def classify_service(
     hv: Any | None,
     pwd_cache: PwdLastSetCache | None = None,
     tier0_cache: Tier0Cache | None = None,
-    resolved_account: str | None = None,
-    resolved_account_sid: str | None = None,
     match_bare_runas: bool = False,
 ) -> ClassificationResult:
     """
@@ -424,7 +457,9 @@ def classify_service(
 
     Unlike tasks, ALL domain-account services inherently store credentials
     in LSA secrets — there is no "no saved credentials" state. Classification
-    focuses on privilege level and account status.
+    focuses on privilege level and account status. Windows SCM only stores
+    domain-qualified account names (no raw SIDs), so no SID resolution
+    parameters are accepted.
 
     Args:
         row: ServiceRow instance (modified in place with type/reason/password_analysis)
@@ -432,7 +467,7 @@ def classify_service(
         hv: HighValueLoader instance (can be None)
         pwd_cache: Pre-fetched dict of username -> pwdLastSet datetime
         tier0_cache: Pre-fetched dict of username -> (is_tier0, group_list) from LDAP
-        resolved_account: Pre-resolved username if account was a SID
+        match_bare_runas: Opt-in fallback matching unresolved bare names against domain data
 
     Returns:
         ClassificationResult with task_type, reason, password_analysis, should_include
@@ -441,10 +476,10 @@ def classify_service(
 
     # Check privilege level
     priv_result = _classify_by_privilege(
-        account, hv, tier0_cache, resolved_account,
-        resolved_account_sid=resolved_account_sid,
-        match_bare_runas=match_bare_runas,
+        account, hv, tier0_cache, match_bare_runas=match_bare_runas
     )
+
+    reason: str | None = None
 
     if priv_result:
         classification, reason = priv_result

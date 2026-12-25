@@ -10,9 +10,29 @@ from impacket.ldap import ldapasn1 as ldapasn1_impacket
 
 from ...utils.cache_manager import get_cache
 from ...utils.helpers import domain_to_base_dn
-from ...utils.ldap import LDAPConnectionError, get_ldap_connection
+from ...utils.ldap import (
+    LDAPConnectionError,
+    get_ldap_connection,
+    invalidate_ldap_connections,
+)
 from ...utils.logging import debug, info, warn
 from ..constants import binary_to_sid, sid_to_binary
+
+# Shared cache category/key for name -> SID lookups. Both name_to_sid.py and the
+# LDAP backend use these helpers so a hit written under one path is visible to
+# every other path (including prefetch under --ldap-domain).
+NAME_TO_SID_CACHE_CATEGORY = "name_to_sid"
+_LDAP_BATCH_SIZE = 20
+
+
+def build_name_cache_key(name: str, domain: str | None, is_computer: bool = False) -> str:
+    """Build the normalized cache key for a name -> SID lookup."""
+    lookup_name = name.upper()
+    if is_computer:
+        lookup_name = lookup_name.rstrip("$")
+        if "." in lookup_name:
+            lookup_name = lookup_name.split(".")[0]
+    return f"name:{lookup_name}:{domain.upper() if domain else 'LOCAL'}"
 
 
 def resolve_sid_via_ldap(
@@ -23,6 +43,7 @@ def resolve_sid_via_ldap(
     password: str | None = None,
     hashes: str | None = None,
     kerberos: bool = False,
+    aes_key: str | None = None,
 ) -> str | None:
     """
     Resolve a SID to a username using LDAP queries to a domain controller.
@@ -38,6 +59,7 @@ def resolve_sid_via_ldap(
         password: LDAP authentication password
         hashes: NTLM hashes for pass-the-hash (format: lm:nt or just nt)
         kerberos: Use Kerberos authentication
+        aes_key: AES key for Kerberos authentication (128 or 256 bit)
 
     Returns:
         The resolved username (sAMAccountName), None if resolution fails
@@ -45,7 +67,7 @@ def resolve_sid_via_ldap(
     try:
         debug(f"Attempting LDAP resolution for SID: {sid}")
 
-        if not username or not (password or hashes or kerberos):
+        if not username or not (password or hashes or kerberos or aes_key):
             debug("No valid credentials provided for LDAP SID resolution")
             return None
 
@@ -69,6 +91,8 @@ def resolve_sid_via_ldap(
                 password=password,
                 hashes=hashes,
                 kerberos=kerberos,
+                aes_key=aes_key,
+                use_cache=True,
             )
         except LDAPConnectionError as e:
             warn(f"Failed to connect to LDAP server {dc_ip} for SID resolution: {e}")
@@ -121,6 +145,7 @@ def resolve_sid_via_ldap(
 
         except Exception as e:
             warn(f"LDAP search error during SID resolution: {e}")
+            invalidate_ldap_connections("ldap")
             return None
 
         return None
@@ -140,6 +165,7 @@ def resolve_name_to_sid_via_ldap(
     password: str | None = None,
     hashes: str | None = None,
     kerberos: bool = False,
+    aes_key: str | None = None,
 ) -> str | None:
     """
     Resolve a computer name or username to its SID using LDAP.
@@ -154,28 +180,20 @@ def resolve_name_to_sid_via_ldap(
         password: LDAP authentication password
         hashes: NTLM hashes for pass-the-hash (format: lm:nt or just nt)
         kerberos: Use Kerberos authentication
+        aes_key: AES key for Kerberos authentication (128 or 256 bit)
 
     Returns:
         SID string (e.g., "S-1-5-21-..."), None if resolution fails
     """
     # Check cache first (before any processing)
     cache = get_cache()
+    cache_key = build_name_cache_key(name, domain, is_computer)
 
-    if cache and is_computer:
-        # Normalize for cache key: strip $ and domain suffix
-        cache_name = name.upper()
-        if cache_name.endswith("$"):
-            cache_name = cache_name[:-1]
-        if "." in cache_name:
-            cache_name = cache_name.split(".")[0]
-        cache_key = f"name:{cache_name}:{domain.upper()}"
-
-        cached_sid = cache.get("computers", cache_key)
+    if cache:
+        cached_sid = cache.get(NAME_TO_SID_CACHE_CATEGORY, cache_key)
         if cached_sid:
-            debug(f"Cache hit for computer {name}: {cached_sid}")
+            debug(f"Cache hit for {name}: {cached_sid}")
             return cached_sid
-    else:
-        cache_key = None  # Only cache computers for now
 
     # Validate domain - must be non-empty and contain at least one dot for LDAP DN construction
     if not domain or len(domain) < 3 or "." not in domain:
@@ -217,6 +235,8 @@ def resolve_name_to_sid_via_ldap(
                 password=password,
                 hashes=hashes,
                 kerberos=kerberos,
+                aes_key=aes_key,
+                use_cache=True,
             )
         except LDAPConnectionError as e:
             warn(f"Failed to connect to LDAP server for name resolution: {e}")
@@ -270,9 +290,8 @@ def resolve_name_to_sid_via_ldap(
                             if sid_string:
                                 account_name = attributes.get("sAMAccountName") or attributes.get("cn") or name
                                 info(f"Resolved {account_name} to SID {sid_string} via LDAP")
-                                # Cache for future lookups (computers only)
-                                if cache and cache_key:
-                                    cache.set("computers", cache_key, sid_string)
+                                if cache:
+                                    cache.set(NAME_TO_SID_CACHE_CATEGORY, cache_key, sid_string)
                                 return sid_string
                             else:
                                 debug(f"Failed to convert binary SID to string for {name}")
@@ -283,6 +302,7 @@ def resolve_name_to_sid_via_ldap(
 
         except Exception as e:
             warn(f"LDAP search error during name→SID resolution: {e}")
+            invalidate_ldap_connections("ldap")
             return None
 
         return None
@@ -291,6 +311,165 @@ def resolve_name_to_sid_via_ldap(
         warn(f"Unexpected error during LDAP name→SID resolution: {e}")
         debug(f"Full traceback: {e}", exc_info=True)
         return None
+
+
+def batch_resolve_computers_to_sid(
+    hostnames: list[str],
+    domain: str,
+    dc_ip: str | None = None,
+    username: str | None = None,
+    password: str | None = None,
+    hashes: str | None = None,
+    kerberos: bool = False,
+    aes_key: str | None = None,
+    batch_size: int = _LDAP_BATCH_SIZE,
+) -> dict[str, str]:
+    """
+    Resolve multiple computer hostnames to SIDs using chunked OR LDAP filters.
+
+    Uses one connection for all chunks and the shared name->SID cache category
+    so prefetch and resolve_name_to_sid() share cache entries.
+
+    Args:
+        hostnames: Computer hostnames (short names or FQDNs)
+        domain: Domain name (FQDN format)
+        dc_ip: Domain controller IP address
+        username: LDAP authentication username
+        password: LDAP authentication password
+        hashes: NTLM hashes for pass-the-hash
+        kerberos: Use Kerberos authentication
+        aes_key: AES key for Kerberos authentication
+        batch_size: Maximum number of names per OR filter
+
+    Returns:
+        Dict mapping normalized uppercase hostname -> SID
+    """
+    if not hostnames:
+        return {}
+
+    if not domain or len(domain) < 3 or "." not in domain:
+        debug(f"Invalid domain '{domain}' for batch computer SID lookup - must be FQDN")
+        return {}
+
+    if not username or not (password or hashes or kerberos or aes_key):
+        debug("No valid credentials provided for batch computer SID lookup")
+        return {}
+
+    requested: dict[str, str] = {}
+    for host in hostnames:
+        if not host:
+            continue
+        normalized = host.upper().rstrip("$")
+        if "." in normalized:
+            normalized = normalized.split(".")[0]
+        if normalized:
+            requested[normalized] = normalized
+
+    if not requested:
+        return {}
+
+    cache = get_cache()
+    results: dict[str, str] = {}
+    remaining: list[str] = []
+
+    for normalized in requested:
+        cached = (
+            cache.get(NAME_TO_SID_CACHE_CATEGORY, build_name_cache_key(normalized, domain, True))
+            if cache
+            else None
+        )
+        if cached:
+            results[normalized] = cached
+        else:
+            remaining.append(normalized)
+
+    if not remaining:
+        return results
+
+    try:
+        conn = get_ldap_connection(
+            dc_ip=dc_ip,
+            domain=domain,
+            username=username,
+            password=password,
+            hashes=hashes,
+            kerberos=kerberos,
+            aes_key=aes_key,
+            use_cache=True,
+        )
+    except LDAPConnectionError as e:
+        warn(f"LDAP connection failed for batch computer SID lookup: {e}")
+        return results
+
+    base_dn = domain_to_base_dn(domain)
+    chunk_size = max(1, batch_size)
+    attributes = ["objectSid", "sAMAccountName", "cn"]
+
+    for i in range(0, len(remaining), chunk_size):
+        batch = remaining[i:i + chunk_size]
+        name_filters = "".join(
+            f"(cn={name})(sAMAccountName={name}$)" for name in batch
+        )
+        search_filter = f"(&(objectClass=computer)(|{name_filters}))"
+        debug(f"LDAP batch computer SID query for {len(batch)} hosts")
+
+        try:
+            search_results = conn.search(
+                searchBase=base_dn,
+                searchFilter=search_filter,
+                attributes=attributes,
+                searchControls=None,
+            )
+        except Exception as e:
+            warn(f"LDAP batch computer search error: {e}")
+            invalidate_ldap_connections("ldap")
+            break
+
+        if not search_results:
+            continue
+
+        for entry in search_results:
+            if not isinstance(entry, ldapasn1_impacket.SearchResultEntry):
+                continue
+
+            sam_name: str | None = None
+            cn_name: str | None = None
+            sid_string: str | None = None
+
+            for attribute in entry["attributes"]:
+                attr_type = str(attribute["type"]).lower()
+                vals = attribute["vals"]
+                if not vals:
+                    continue
+                if attr_type == "samaccountname":
+                    sam_name = str(vals[0]).upper().rstrip("$")
+                elif attr_type == "cn":
+                    cn_name = str(vals[0]).upper().rstrip("$")
+                elif attr_type == "objectsid":
+                    try:
+                        raw_value = vals[0]
+                        binary_sid_data = (
+                            raw_value.asOctets() if hasattr(raw_value, "asOctets") else bytes(raw_value)
+                        )
+                        sid_string = binary_to_sid(binary_sid_data)
+                    except (ValueError, TypeError, AttributeError):
+                        sid_string = None
+
+            if not sid_string:
+                continue
+
+            matches = {n for n in (sam_name, cn_name) if n and n in requested}
+            for normalized in matches:
+                results[normalized] = sid_string
+                if cache:
+                    cache.set(
+                        NAME_TO_SID_CACHE_CATEGORY,
+                        build_name_cache_key(normalized, domain, True),
+                        sid_string,
+                    )
+
+    info(f"Resolved {len(results)} computer SIDs via LDAP batch lookup")
+    return results
 
 
 def _filetime(attr_vals: list[str]) -> datetime | None:
@@ -303,6 +482,26 @@ def _filetime(attr_vals: list[str]) -> datetime | None:
     except (ValueError, OSError):
         pass
     return None
+
+
+def _decode_cached_datetime(value: Any) -> Any:
+    """Decode a cached timestamp (epoch seconds or ISO-8601) back to a UTC datetime."""
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, datetime):
+        return value
+    if isinstance(value, (int, float)):
+        try:
+            return datetime.fromtimestamp(value, tz=UTC)
+        except (OverflowError, OSError, ValueError):
+            return value
+    if isinstance(value, str):
+        try:
+            parsed = datetime.fromisoformat(value)
+        except ValueError:
+            return value
+        return parsed.replace(tzinfo=UTC) if parsed.tzinfo is None else parsed.astimezone(UTC)
+    return value
 
 
 def batch_get_user_attributes(
@@ -368,6 +567,11 @@ def batch_get_user_attributes(
     for norm_user in users_to_query:
         cached = cache.get("user_attrs", norm_user) if cache else None
         if cached:
+            if isinstance(cached, dict):
+                cached = dict(cached)
+                for attr in ("pwdLastSet", "lastLogon"):
+                    if attr in cached:
+                        cached[attr] = _decode_cached_datetime(cached[attr])
             results[norm_user] = cached
             debug(f"Cache hit for user attributes: {norm_user}")
         else:
@@ -392,6 +596,7 @@ def batch_get_user_attributes(
             hashes=hashes,
             kerberos=kerberos,
             aes_key=aes_key,
+            use_cache=True,
         )
     except LDAPConnectionError as e:
         warn(f"LDAP connection failed for user attribute lookup: {e}")
@@ -401,9 +606,8 @@ def batch_get_user_attributes(
     base_dn = domain_to_base_dn(domain)
 
     # Query users in batches using OR filter
-    BATCH_SIZE = 20
-    for i in range(0, len(users_needing_query), BATCH_SIZE):
-        batch = users_needing_query[i:i + BATCH_SIZE]
+    for i in range(0, len(users_needing_query), _LDAP_BATCH_SIZE):
+        batch = users_needing_query[i:i + _LDAP_BATCH_SIZE]
 
         # Build OR filter for batch
         if len(batch) == 1:
@@ -463,7 +667,8 @@ def batch_get_user_attributes(
 
         except Exception as e:
             warn(f"LDAP batch query error: {e}")
-            continue
+            invalidate_ldap_connections("ldap")
+            break
 
     info(f"Retrieved attributes for {len(results)} users via LDAP")
     return results

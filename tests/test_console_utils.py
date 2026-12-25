@@ -7,6 +7,7 @@ Tests cover:
 - print_banner function
 """
 
+import os
 from unittest.mock import patch
 
 import pytest
@@ -31,8 +32,10 @@ from taskhound.utils.console import (
 
 
 @pytest.fixture(autouse=True)
-def reset_verbosity():
-    """Reset verbosity flags before each test"""
+def reset_verbosity(monkeypatch):
+    """Reset verbosity flags and debug env vars before each test"""
+    monkeypatch.delenv("DEBUG", raising=False)
+    monkeypatch.delenv("TASKHOUND_DEBUG", raising=False)
     set_verbosity(False, False)
     yield
     set_verbosity(False, False)
@@ -190,6 +193,27 @@ class TestDebugMessages:
         assert mock_console.print.call_count == 1
         mock_console.print_exception.assert_called_once()
 
+    @patch.object(console, 'console')
+    @pytest.mark.parametrize("env_name", ["DEBUG", "TASKHOUND_DEBUG"])
+    def test_debug_printed_when_env_flag_set(self, mock_console, monkeypatch, env_name):
+        """DEBUG / TASKHOUND_DEBUG env vars should enable debug output"""
+        monkeypatch.setenv(env_name, "1")
+        debug("Debug from env")
+
+        mock_console.print.assert_called_once()
+        call_args = mock_console.print.call_args[0][0]
+        assert "[DEBUG]" in call_args
+        assert "Debug from env" in call_args
+
+    @patch.object(console, 'console')
+    @pytest.mark.parametrize("env_value", ["", "0", "false", "OFF", "no"])
+    def test_debug_not_printed_for_falsy_env_flag(self, mock_console, monkeypatch, env_value):
+        """Explicitly disabled env values must not enable debug output"""
+        monkeypatch.setenv("DEBUG", env_value)
+        debug("Debug disabled")
+
+        mock_console.print.assert_not_called()
+
 
 # ============================================================================
 # Test: Verbosity Control
@@ -233,6 +257,25 @@ class TestVerbosityControl:
         set_verbosity(False, True)
 
         assert _is_verbose() is True
+
+    def test_env_debug_implies_verbose(self, monkeypatch):
+        """Environment debug flags should imply verbose mode too"""
+        monkeypatch.setenv("TASKHOUND_DEBUG", "1")
+
+        assert _is_debug() is True
+        assert _is_verbose() is True
+
+    def test_set_verbosity_does_not_mutate_env(self):
+        """set_verbosity must not write or clear debug env vars"""
+        set_verbosity(True, True)
+        assert "DEBUG" not in os.environ
+        assert "TASKHOUND_DEBUG" not in os.environ
+
+        set_verbosity(False, False)
+        assert "DEBUG" not in os.environ
+        assert "TASKHOUND_DEBUG" not in os.environ
+        assert _is_verbose() is False
+        assert _is_debug() is False
 
 
 # ============================================================================

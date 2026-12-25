@@ -272,41 +272,102 @@ class TestCacheManagerInvalidate:
 class TestCacheManagerThreadSafety:
     """Tests for thread safety"""
 
-    def test_has_lock(self):
-        """Should have RLock for session cache"""
-        cache = CacheManager(enabled=False)
-
-        assert cache._session_lock is not None
-
-    def test_concurrent_access(self):
-        """Should handle concurrent access"""
+    def test_session_reads_and_writes_block_on_lock(self):
+        """get() and set() must acquire the session lock before touching state."""
         import threading
 
         cache = CacheManager(enabled=False)
-        results = []
+        cache.set("cat", "existing", "value")
+
+        def run_in_thread(fn):
+            started = threading.Event()
+            finished = threading.Event()
+            outcome = {}
+
+            def worker():
+                started.set()
+                outcome["result"] = fn()
+                finished.set()
+
+            thread = threading.Thread(target=worker)
+            thread.start()
+            assert started.wait(1.0)
+            return thread, finished, outcome
+
+        cache._session_lock.acquire()
+        try:
+            reader, reader_done, reader_result = run_in_thread(lambda: cache.get("cat", "existing"))
+            assert not reader_done.wait(0.1), "get() did not wait for the held session lock"
+        finally:
+            cache._session_lock.release()
+        assert reader_done.wait(1.0)
+        reader.join(1.0)
+        assert reader_result["result"] == "value"
+
+        cache._session_lock.acquire()
+        try:
+            writer, writer_done, _ = run_in_thread(lambda: cache.set("cat", "new", "written"))
+            assert not writer_done.wait(0.1), "set() did not wait for the held session lock"
+        finally:
+            cache._session_lock.release()
+        assert writer_done.wait(1.0)
+        writer.join(1.0)
+        assert cache.get("cat", "new") == "written"
+
+    def test_concurrent_access(self):
+        """Concurrent readers and writers must observe consistent values."""
+        import threading
+
+        cache = CacheManager(enabled=False)
+        preloaded = {f"seed_{i}": {"value": i} for i in range(10)}
+        for key, value in preloaded.items():
+            cache.set("cat", key, value)
+
+        writers = 5
+        readers = 5
+        writes_per_writer = 20
+        reads_per_reader = 20
+        barrier = threading.Barrier(writers + readers)
+        errors = []
+        observed = []
+        observed_lock = threading.Lock()
 
         def writer(n):
-            for i in range(10):
-                cache.set("cat", f"key_{n}_{i}", f"value_{n}_{i}")
+            try:
+                barrier.wait(timeout=5.0)
+                for i in range(writes_per_writer):
+                    cache.set("cat", f"key_{n}_{i}", f"value_{n}_{i}")
+            except Exception as exc:  # pragma: no cover - surfaced through assertion
+                errors.append(f"writer {n}: {exc!r}")
 
         def reader(n):
-            for i in range(10):
-                result = cache.get("cat", f"key_{n}_{i}")
-                results.append(result)
+            try:
+                barrier.wait(timeout=5.0)
+                for _ in range(reads_per_reader):
+                    for key, expected in preloaded.items():
+                        actual = cache.get("cat", key)
+                        with observed_lock:
+                            observed.append((key, actual, expected))
+            except Exception as exc:  # pragma: no cover - surfaced through assertion
+                errors.append(f"reader {n}: {exc!r}")
 
-        threads = []
-        for n in range(5):
-            t1 = threading.Thread(target=writer, args=(n,))
-            threads.append(t1)
+        threads = [threading.Thread(target=writer, args=(n,)) for n in range(writers)]
+        threads += [threading.Thread(target=reader, args=(n,)) for n in range(readers)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=10.0)
 
-        for t in threads:
-            t.start()
+        assert not any(thread.is_alive() for thread in threads)
+        assert errors == []
+        expected_reads = readers * reads_per_reader * len(preloaded)
+        assert len(observed) == expected_reads
+        assert all(actual == expected for _, actual, expected in observed)
+        assert cache.stats["session_hits"] == expected_reads
 
-        for t in threads:
-            t.join()
-
-        # No exceptions should have occurred
-        assert True
+        for n in range(writers):
+            for i in range(writes_per_writer):
+                assert cache.get("cat", f"key_{n}_{i}") == f"value_{n}_{i}"
 
     def test_concurrent_persistent_access(self):
         """Should handle concurrent SQLite access from multiple threads without errors.
@@ -508,11 +569,4 @@ class TestCacheManagerInvalidateSpecific:
             assert cache.get("cat", "key1") is None
 
             cache.close()
-
-    def test_print_stats_exists(self):
-        """Should have print_stats method"""
-        cache = CacheManager(enabled=False)
-
-        # Method should exist
-        assert hasattr(cache, 'print_stats')
 

@@ -5,13 +5,14 @@
 
 import os
 import traceback
+from collections.abc import Sequence
 from typing import Any
 
 from ..utils.helpers import netbios_from_fqdn
 from ..utils.logging import good, info, warn
 
 
-def setup_backup_directory(target: str, backup_dir: str | None, debug: bool = False) -> str | None:
+def setup_backup_directory(target: str, backup_dir: str | None) -> str | None:
     """
     Create backup directory structure for raw XML files.
 
@@ -24,7 +25,6 @@ def setup_backup_directory(target: str, backup_dir: str | None, debug: bool = Fa
     Args:
         target: Target host identifier
         backup_dir: Base backup directory path (e.g., ./output/raw_backups)
-        debug: Enable debug output
 
     Returns:
         Path to target-specific tasks backup directory, or None if disabled/failed
@@ -54,6 +54,8 @@ def perform_credential_validation(
     aes_key: str | None,
     kerberos: bool,
     dc_ip: str | None,
+    smb: Any | None = None,
+    timeout: int = 60,
     debug: bool = False,
 ) -> dict[str, Any]:
     """
@@ -69,6 +71,8 @@ def perform_credential_validation(
         aes_key: Kerberos AES key
         kerberos: Use Kerberos authentication
         dc_ip: Domain controller IP
+        smb: Existing authenticated SMB session to reuse for the RPC pipe
+        timeout: RPC/SMB connect timeout in seconds
         debug: Enable debug output
 
     Returns:
@@ -102,14 +106,22 @@ def perform_credential_validation(
             aes_key=aes_key or "",
             kerberos=kerberos,
             dc_ip=dc_ip or "",
+            smb=smb,
+            timeout=timeout,
         )
 
-        if not rpc_client.connect():
-            warn(f"{target}: Failed to connect to Task Scheduler RPC")
-            return {}
+        try:
+            if not rpc_client.connect():
+                warn(f"{target}: Failed to connect to Task Scheduler RPC")
+                return {}
 
-        results = rpc_client.validate_specific_tasks(password_task_paths)
-        rpc_client.disconnect()
+            results = rpc_client.validate_specific_tasks(password_task_paths)
+        finally:
+            try:
+                rpc_client.disconnect()
+            except Exception:
+                if debug:
+                    traceback.print_exc()
 
         if results:
             valid_count = sum(1 for r in results.values() if r.password_valid)
@@ -141,6 +153,7 @@ def perform_dpapi_looting(
     *,
     dpapi_key: str | None,
     backup_target_dir: str | None,
+    task_files: list[tuple[str, bytes]] | None = None,
     debug: bool = False,
 ) -> tuple[list[Any], list[str]]:
     """
@@ -151,6 +164,7 @@ def perform_dpapi_looting(
         smb: SMB connection
         dpapi_key: DPAPI key for live decryption (None for offline collection)
         backup_target_dir: Backup directory (for nested loot storage)
+        task_files: Already-fetched (rel_path, xml_bytes) task payloads to avoid re-crawling
         debug: Enable debug output
 
     Returns:
@@ -165,7 +179,7 @@ def perform_dpapi_looting(
             from ..dpapi.looter import loot_credentials
 
             info(f"{target}: Starting DPAPI credential looting...")
-            decrypted_creds = loot_credentials(smb, dpapi_key)
+            decrypted_creds = loot_credentials(smb, dpapi_key, task_files=task_files)
             decrypted_count = sum(1 for c in decrypted_creds if getattr(c, "password", None) is not None)
             protected_count = sum(1 for c in decrypted_creds if getattr(c, "credential_guard", False) is True)
 
@@ -241,7 +255,7 @@ def perform_dpapi_looting(
 
 def prefetch_pwd_last_set(
     target: str,
-    items: list[tuple[str, bytes]],
+    items: Sequence[tuple[Any, ...]],
     *,
     domain: str,
     dc_ip: str | None,
@@ -263,7 +277,8 @@ def prefetch_pwd_last_set(
 
     Args:
         target: Target host (for logging)
-        items: List of (rel_path, xml_bytes) tuples
+        items: Sequence of (rel_path, xml_bytes) or pre-parsed
+            (rel_path, xml_bytes, metadata) tuples
         domain: Domain for LDAP auth
         dc_ip: Domain controller IP
         username: LDAP auth username
@@ -290,10 +305,12 @@ def prefetch_pwd_last_set(
     if no_ldap or (hv and hv.loaded):
         return pwd_cache
 
-    # Collect unique runas users from all tasks with stored credentials
+    # Collect unique runas users from all tasks with stored credentials.
+    # Callers that already parsed the XML pass (rel_path, xml_bytes, meta)
+    # so the metadata is reused instead of re-parsing.
     unique_users = set()
-    for _rel_path, xml_bytes in items:
-        meta = parse_task_xml(xml_bytes)
+    for item in items:
+        meta = item[2] if len(item) >= 3 else parse_task_xml(item[1])
         runas = meta.get("runas")
         if not runas:
             continue
@@ -314,6 +331,8 @@ def prefetch_pwd_last_set(
         ldap_auth_domain, ldap_auth_user, ldap_auth_pass, ldap_auth_hashes = effective_ldap_creds(
             domain, username, password, hashes, ldap_domain, ldap_user, ldap_password, ldap_hashes
         )
+        if not ldap_auth_domain:
+            return pwd_cache
 
         results = batch_get_user_attributes(
             usernames=list(unique_users),
@@ -403,6 +422,8 @@ def prefetch_tier0_members(
         ldap_auth_domain, ldap_auth_user, ldap_auth_pass, ldap_auth_hashes = effective_ldap_creds(
             domain, username, password, hashes, ldap_domain, ldap_user, ldap_password, ldap_hashes
         )
+        if not ldap_auth_domain:
+            return tier0_cache
 
         tier0_cache = fetch_tier0_members(
             domain=ldap_auth_domain,
@@ -532,7 +553,6 @@ def perform_service_enumeration(
             hv=hv,
             pwd_cache=pwd_cache,
             tier0_cache=tier0_cache,
-            resolved_account=row.resolved_runas,
             match_bare_runas=match_bare_runas,
         )
 
@@ -575,6 +595,36 @@ def _compute_gmsa_hmac(domain_netbios: str, account: str) -> str | None:
         return None
 
 
+def _match_gmsa_ntlm_hash(
+    account: str,
+    gmsa_credentials: Sequence[Any],
+    default_netbios: str | None = None,
+) -> str | None:
+    """Match a gMSA account name against LSA-extracted gMSA credentials.
+
+    Uses the ``DOMAIN\\`` prefix of the account as the NetBIOS domain when
+    present, falling back to ``default_netbios``. Returns ``NTLM:<hash>`` for
+    the first credential whose HMAC matches the account, otherwise None.
+    """
+    if "\\" in account:
+        domain_part, _, account_name = account.partition("\\")
+        netbios = domain_part.upper()
+    else:
+        if not default_netbios:
+            return None
+        netbios = default_netbios
+        account_name = account
+
+    expected_hmac = _compute_gmsa_hmac(netbios, account_name)
+    if not expected_hmac:
+        return None
+
+    for gmsa_cred in gmsa_credentials:
+        if gmsa_cred.gmsa_id == expected_hmac:
+            return f"NTLM:{gmsa_cred.ntlm_hash}"
+    return None
+
+
 def _map_lsa_creds_to_service_rows(
     service_rows: list[Any],
     credentials: list[Any],
@@ -592,22 +642,35 @@ def _map_lsa_creds_to_service_rows(
     """
     matched = 0
 
-    # Map regular service credentials
+    def _account_name(value: str) -> str:
+        return value.split("\\")[-1].lower() if "\\" in value else value.lower()
+
+    # Pass 1: exact service-name matches win over account-only matches.
     for cred in credentials:
+        if not cred.service_name:
+            continue
         for row in service_rows:
-            if row.is_gmsa:
+            if row.is_gmsa or row.service_name != cred.service_name:
                 continue
-            if cred.service_name and cred.service_name == row.service_name:
+            if row.decrypted_password != cred.password:
                 row.decrypted_password = cred.password
                 matched += 1
-                break
-            elif cred.account and row.start_name:
-                cred_user = cred.account.split("\\")[-1].lower() if "\\" in cred.account else cred.account.lower()
-                row_user = row.start_name.split("\\")[-1].lower() if "\\" in row.start_name else row.start_name.lower()
-                if cred_user == row_user:
-                    row.decrypted_password = cred.password
-                    matched += 1
-                    break
+
+    # Pass 2: map an account credential to every still-unmatched non-gMSA
+    # service row running under that account (multiple services can share one
+    # account, e.g. CORP\websvc).
+    for cred in credentials:
+        if not cred.account:
+            continue
+        cred_user = _account_name(cred.account)
+        for row in service_rows:
+            if row.is_gmsa or not row.start_name:
+                continue
+            if row.decrypted_password is not None:
+                continue
+            if _account_name(row.start_name) == cred_user:
+                row.decrypted_password = cred.password
+                matched += 1
 
     # Map gMSA NTLM hashes by computing HMAC from account name
     gmsa_matched = 0
@@ -620,27 +683,12 @@ def _map_lsa_creds_to_service_rows(
             if not row.is_gmsa or not row.start_name:
                 continue
 
-            # Extract the account name (DOMAIN\account$ or just account$)
-            if "\\" in row.start_name:
-                # Use the prefix from the service account for NetBIOS if available
-                row_netbios = row.start_name.split("\\")[0].upper()
-                account = row.start_name.split("\\")[1]
-            else:
-                row_netbios = netbios
-                account = row.start_name
-
-            # Compute HMAC for this account (uses NetBIOS domain, strips $)
-            expected_hmac = _compute_gmsa_hmac(row_netbios, account)
-            if not expected_hmac:
+            ntlm = _match_gmsa_ntlm_hash(row.start_name, gmsa_credentials, netbios)
+            if not ntlm:
                 continue
-
-            # Match against extracted gMSA credentials
-            for gmsa_cred in gmsa_credentials:
-                if gmsa_cred.gmsa_id == expected_hmac:
-                    row.decrypted_password = f"NTLM:{gmsa_cred.ntlm_hash}"
-                    row.reason = "[gMSA] NTLM hash extracted from LSA secrets"
-                    gmsa_matched += 1
-                    break
+            row.decrypted_password = ntlm
+            row.reason = "[gMSA] NTLM hash extracted from LSA secrets"
+            gmsa_matched += 1
 
     if matched:
         good(f"{target}: Matched {matched} LSA credential(s) to service accounts")

@@ -1,93 +1,78 @@
-# Logging utilities - delegates to rich console.
+# Logging utilities - delegates to the rich console.
 #
-# This module maintains backwards compatibility for existing imports while
-# delegating all output to the rich-based console module.
+# Compatibility facade over taskhound.utils.console. All verbosity state lives
+# in console.py; this module keeps no duplicate flags. The legacy `_VERBOSE`
+# and `_DEBUG` attributes are exposed read-only through module __getattr__ for
+# callers that still inspect them.
+#
+# Semantics:
+# - status() and error() always print.
+# - warn() prints unless verbose_only=True and verbosity is off.
+# - good() and info() are verbose-gated by default (legacy TaskHound output),
+#   and honor verbose_only=False to print unconditionally.
+# - debug() prints when debug is enabled through set_verbosity() or the
+#   DEBUG / TASKHOUND_DEBUG environment variables.
 
-import os
-
-from .console import (
-    debug as _debug,
-)
-from .console import (
-    error as _error,
-)
-from .console import (
-    good as _good,
-)
-from .console import (
-    info as _info,
-)
-from .console import (
-    set_verbosity as _set_verbosity,
-)
-from .console import (
-    status as _status,
-)
-from .console import (
-    warn as _warn,
-)
-
-_VERBOSE = False
-_DEBUG = False
+from . import console as _console
 
 
-def set_verbosity(verbose: bool, debug_flag: bool):
-    """Set verbosity levels for both old and new systems."""
-    global _VERBOSE, _DEBUG
-    _VERBOSE = verbose
-    _DEBUG = debug_flag
-    _set_verbosity(verbose, debug_flag)
+def set_verbosity(verbose: bool, debug_flag: bool) -> None:
+    """Set verbosity for the shared console state.
 
-    # Also set env var for compatibility with other modules
-    if debug_flag:
-        os.environ["TASKHOUND_DEBUG"] = "1"
-
-
-def status(msg: str):
-    """Always print status message (concise output)."""
-    _status(msg)
-
-
-def good(msg: str, verbose_only: bool = False):
-    """Print success message (verbose/debug only for backwards compat).
-
-    Args:
-        msg: Message to print
-        verbose_only: If True, only print in verbose mode (default behavior anyway)
+    Updates/clears both the verbose and debug flags together. The
+    DEBUG/TASKHOUND_DEBUG environment variables are read dynamically by the
+    console and are never written or cleared here.
     """
-    if _VERBOSE or _DEBUG:
-        _good(msg)
+    _console.set_verbosity(verbose, debug_flag)
 
 
-def warn(msg: str, verbose_only: bool = False):
+def status(msg: str) -> None:
+    """Always print status message (concise output)."""
+    _console.status(msg)
+
+
+def good(msg: str, verbose_only: bool = True) -> None:
+    """Print success message.
+
+    Unlike console.good, the legacy logging facade is verbose-gated by
+    default. Pass ``verbose_only=False`` to print unconditionally.
+    """
+    _console.good(msg, verbose_only=verbose_only)
+
+
+def warn(msg: str, verbose_only: bool = False) -> None:
     """Print warning message.
 
     Args:
         msg: Message to print
         verbose_only: If True, only print in verbose mode
     """
-    _warn(msg, verbose_only=verbose_only)
+    _console.warn(msg, verbose_only=verbose_only)
 
 
-def error(msg: str):
-    """Print error message."""
-    _error(msg)
+def error(msg: str) -> None:
+    """Always print error message."""
+    _console.error(msg)
 
 
-def info(msg: str, verbose_only: bool = False):
-    """Print info message (verbose/debug only for backwards compat).
+def info(msg: str, verbose_only: bool = True) -> None:
+    """Print info message.
 
-    Args:
-        msg: Message to print
-        verbose_only: If True, only print in verbose mode (same as default behavior)
+    Unlike console.info, the legacy logging facade is verbose-gated by
+    default. Pass ``verbose_only=False`` to print unconditionally.
     """
-    # verbose_only parameter is kept for API consistency but info()
-    # is already verbose-only by default
-    if _VERBOSE or _DEBUG:
-        _info(msg)
+    _console.info(msg, verbose_only=verbose_only)
 
 
-def debug(msg: str, exc_info: bool = False):
-    """Debug logging - only prints if DEBUG flag is enabled."""
-    if _DEBUG or os.getenv("DEBUG") or os.getenv("TASKHOUND_DEBUG"):
-        _debug(msg, exc_info=exc_info)
+def debug(msg: str, exc_info: bool = False) -> None:
+    """Print debug message when debug verbosity or env flag is enabled."""
+    _console.debug(msg, exc_info=exc_info)
+
+
+def __getattr__(name: str) -> bool:
+    """Expose legacy read-only verbosity flags from the shared console state."""
+    if name == "_VERBOSE":
+        return _console._is_verbose()
+    if name == "_DEBUG":
+        return _console._is_debug()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

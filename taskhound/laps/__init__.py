@@ -44,7 +44,6 @@ from .models import (
 
 # Parsing functions
 from .parsing import (
-    parse_filetime,
     parse_mslaps_password,
 )
 
@@ -71,7 +70,6 @@ __all__ = [
     "decrypt_laps_password",
     # Parsing
     "parse_mslaps_password",
-    "parse_filetime",
     "parse_ad_timestamp",  # Re-exported for backward compat
     # Query
     "get_laps_passwords",

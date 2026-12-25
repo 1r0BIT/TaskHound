@@ -10,9 +10,11 @@ Tests the HTML audit report generation including:
 
 import os
 import tempfile
+import time
 
 import pytest
 
+from taskhound.models.task import TaskRow
 from taskhound.output.html_report import (
     AuditStatistics,
     SeverityScore,
@@ -178,7 +180,7 @@ class TestSeverityCalculation:
             "credential_guard": True,
         }
         summary = _generate_attack_path_summary(
-            AuditStatistics(), [(SeverityScore(level="HIGH", score=0, factors=[]), row, "task")]
+            AuditStatistics(), [(SeverityScore(level="HIGH", factors=[]), row, "task")]
         )
         assert "Credential Guard was detected on 1 host" in summary
         assert "hijacked" in summary
@@ -295,25 +297,11 @@ class TestSeverityScore:
 
     def test_css_class_generation(self):
         """CSS class should be lowercase severity level."""
-        score = SeverityScore(level="CRITICAL", score=90, factors=[])
-        assert score.css_class == "severity-critical"
+        severity = SeverityScore(level="CRITICAL", factors=[])
+        assert severity.css_class == "severity-critical"
 
-        score = SeverityScore(level="HIGH", score=70, factors=[])
-        assert score.css_class == "severity-high"
-
-    def test_badge_color_mapping(self):
-        """Badge colors should map to severity levels."""
-        critical = SeverityScore(level="CRITICAL", score=90, factors=[])
-        high = SeverityScore(level="HIGH", score=70, factors=[])
-        medium = SeverityScore(level="MEDIUM", score=50, factors=[])
-        low = SeverityScore(level="LOW", score=25, factors=[])
-        info = SeverityScore(level="INFO", score=10, factors=[])
-
-        assert critical.badge_color == "#dc2626"  # Red
-        assert high.badge_color == "#ea580c"      # Orange
-        assert medium.badge_color == "#ca8a04"    # Yellow
-        assert low.badge_color == "#2563eb"       # Blue
-        assert info.badge_color == "#6b7280"      # Gray
+        severity = SeverityScore(level="HIGH", factors=[])
+        assert severity.css_class == "severity-high"
 
 
 # ============================================================================
@@ -338,25 +326,11 @@ class TestStatisticsCalculation:
         # 2 TIER-0 tasks: tier0_task_stored_creds and decrypted_task
         assert stats.tier0_count == 2
 
-    def test_stored_creds_counting(self, sample_rows):
-        """Should correctly count tasks with stored credentials."""
-        stats = calculate_statistics(sample_rows)
-
-        # 3 tasks have stored_credentials
-        assert stats.stored_creds_count == 3
-
     def test_decrypted_counting(self, sample_rows):
         """Should correctly count tasks with decrypted passwords."""
         stats = calculate_statistics(sample_rows)
 
         assert stats.decrypted_count == 1
-
-    def test_unique_accounts(self, sample_rows):
-        """Should correctly count unique accounts."""
-        stats = calculate_statistics(sample_rows)
-
-        # Administrator, ServiceAccount, User1, DomainAdmin = 4 unique
-        assert stats.unique_accounts == 4
 
     def test_tier0_accounts_list(self, sample_rows):
         """Should track TIER-0 account names."""
@@ -370,41 +344,33 @@ class TestStatisticsCalculation:
         """Should calculate overall risk based on findings."""
         # Critical findings -> CRITICAL risk
         critical_stats = AuditStatistics(
-            total_hosts=1, total_tasks=1, hosts_with_findings=1,
+            total_hosts=1, total_tasks=1,
             critical_count=1, high_count=0, medium_count=0, low_count=0, info_count=0,
-            tier0_count=0, priv_count=0, task_count=1,
-            stored_creds_count=0, decrypted_count=0, valid_creds_count=0,
-            unique_accounts=1, tier0_accounts=[],
+            tier0_count=0, decrypted_count=0, tier0_accounts=[],
         )
         assert critical_stats.overall_risk == "CRITICAL"
 
         # Decrypted passwords -> CRITICAL risk
         decrypt_stats = AuditStatistics(
-            total_hosts=1, total_tasks=1, hosts_with_findings=1,
+            total_hosts=1, total_tasks=1,
             critical_count=0, high_count=0, medium_count=0, low_count=0, info_count=1,
-            tier0_count=0, priv_count=0, task_count=1,
-            stored_creds_count=0, decrypted_count=1, valid_creds_count=0,
-            unique_accounts=1, tier0_accounts=[],
+            tier0_count=0, decrypted_count=1, tier0_accounts=[],
         )
         assert decrypt_stats.overall_risk == "CRITICAL"
 
         # High findings or TIER-0 -> HIGH risk
         high_stats = AuditStatistics(
-            total_hosts=1, total_tasks=1, hosts_with_findings=1,
+            total_hosts=1, total_tasks=1,
             critical_count=0, high_count=1, medium_count=0, low_count=0, info_count=0,
-            tier0_count=0, priv_count=0, task_count=1,
-            stored_creds_count=0, decrypted_count=0, valid_creds_count=0,
-            unique_accounts=1, tier0_accounts=[],
+            tier0_count=0, decrypted_count=0, tier0_accounts=[],
         )
         assert high_stats.overall_risk == "HIGH"
 
         # No significant findings -> INFO
         clean_stats = AuditStatistics(
-            total_hosts=1, total_tasks=1, hosts_with_findings=0,
+            total_hosts=1, total_tasks=1,
             critical_count=0, high_count=0, medium_count=0, low_count=0, info_count=1,
-            tier0_count=0, priv_count=0, task_count=1,
-            stored_creds_count=0, decrypted_count=0, valid_creds_count=0,
-            unique_accounts=1, tier0_accounts=[],
+            tier0_count=0, decrypted_count=0, tier0_accounts=[],
         )
         assert clean_stats.overall_risk == "INFO"
 
@@ -473,31 +439,6 @@ class TestStatisticsCalculation:
         assert len(stats.tier0_accounts) == 1
         # Should prefer the version with domain prefix
         assert "\\" in stats.tier0_accounts[0]
-
-    def test_unique_accounts_deduplication(self):
-        """Should deduplicate unique accounts with different formats."""
-        rows = [
-            {
-                "host": "host1",
-                "type": "TASK",
-                "runas": "DOMAIN\\ServiceUser",
-            },
-            {
-                "host": "host2",
-                "type": "TASK",
-                "runas": "domain\\serviceuser",
-            },
-            {
-                "host": "host3",
-                "type": "TASK",
-                "runas": "ServiceUser",
-            },
-        ]
-        stats = calculate_statistics(rows)
-
-        # Should deduplicate to 1 unique account
-        assert stats.unique_accounts == 1
-
 
 # ============================================================================
 # HTML Generation Tests
@@ -584,11 +525,13 @@ class TestAuditSummary:
         assert len(findings) == 4  # Excludes FAILURE row
 
     def test_findings_sorted_by_severity(self, sample_rows):
-        """Findings should be sorted by severity score descending."""
+        """Findings should be sorted by severity level descending."""
         _, findings = generate_audit_summary(sample_rows)
 
-        scores = [f[0].score for f in findings]
-        assert scores == sorted(scores, reverse=True)
+        order = {"CRITICAL": 5, "HIGH": 4, "MEDIUM": 3, "LOW": 2, "INFO": 1}
+        ranks = [order[f[0].level] for f in findings]
+        assert ranks == sorted(ranks, reverse=True)
+        assert [f[0].level for f in findings] == ["CRITICAL", "HIGH", "MEDIUM", "INFO"]
 
     def test_findings_include_severity_and_row(self, sample_rows):
         """Each finding should be a tuple of (SeverityScore, row_dict, kind)."""
@@ -618,7 +561,7 @@ class TestEdgeCases:
         }
 
         stats = calculate_statistics([task])
-        assert stats.unique_accounts == 1
+        assert stats.total_tasks == 1
 
     def test_task_with_sid_runas(self):
         """Should handle tasks with SID as runas."""
@@ -631,8 +574,9 @@ class TestEdgeCases:
         }
 
         stats = calculate_statistics([task])
-        # SID-based runas should not be counted as unique account
-        assert stats.unique_accounts == 0
+        # SID-based runas should still be counted as a task finding
+        assert stats.total_tasks == 1
+        assert stats.low_count == 1
 
     def test_mixed_taskrow_and_dict(self):
         """Should handle mix of TaskRow objects and dicts."""
@@ -725,3 +669,243 @@ class TestEdgeCases:
 
             # Should have fallback values
             assert "N/A" in content or "Unknown" in content
+
+
+class TestSkippedRows:
+    """SKIPPED (dual-homed duplicate) rows are not findings."""
+
+    def test_skipped_rows_excluded_from_statistics_and_findings(self):
+        skipped = TaskRow.skipped("DUP.DOMAIN.COM", "Duplicate of DC01", target_ip="10.0.0.2")
+        normal = {
+            "host": "WS01.DOMAIN.COM",
+            "path": "\\UserTask",
+            "type": "TASK",
+            "runas": "DOMAIN\\User1",
+            "credentials_hint": "no_saved_credentials",
+        }
+
+        stats = calculate_statistics([skipped, normal])
+        assert stats.total_tasks == 1
+        assert stats.total_hosts == 1
+
+        _, findings = generate_audit_summary([skipped, normal])
+        assert len(findings) == 1
+        assert findings[0][1]["host"] == "WS01.DOMAIN.COM"
+
+        only_skipped = calculate_statistics([skipped])
+        assert only_skipped.total_tasks == 0
+        assert only_skipped.total_hosts == 0
+        _, empty_findings = generate_audit_summary([skipped])
+        assert empty_findings == []
+
+    def test_skipped_rows_excluded_from_html_report(self):
+        skipped = TaskRow.skipped("DUP.DOMAIN.COM", "Duplicate of DC01", target_ip="10.0.0.2")
+        normal = {
+            "host": "WS01.DOMAIN.COM",
+            "path": "\\UserTask",
+            "type": "TASK",
+            "runas": "DOMAIN\\User1",
+            "credentials_hint": "no_saved_credentials",
+        }
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            output_path = os.path.join(tmpdir, "report.html")
+            generate_html_report([skipped, normal], output_path)
+            with open(output_path, encoding="utf-8") as f:
+                content = f.read()
+
+        assert "DUP.DOMAIN.COM" not in content
+        assert "Duplicate of DC01" not in content
+        assert "WS01.DOMAIN.COM" in content
+
+
+class TestFindingDetail:
+    """Detail panel reads real TaskRow fields and credential states."""
+
+    def test_detail_renders_trigger_command_last_run_and_return_code(self):
+        row = TaskRow(
+            host="DC01.DOMAIN.COM",
+            path="\\Windows\\System32\\Tasks\\AdminBackup",
+            type="TIER-0",
+            runas="DOMAIN\\Administrator",
+            command="powershell.exe",
+            arguments="-File C:\\scripts\\backup.ps1",
+            trigger_type="Calendar",
+            start_boundary="2024-01-01T08:00:00",
+            interval="PT30M",
+            days_interval="1",
+            cred_status="valid",
+            cred_password_valid=True,
+            cred_hijackable=True,
+            cred_last_run="2024-01-02T03:04:05",
+            cred_return_code="0x0",
+        )
+
+        detail = _generate_finding_detail(row, "task", "finding-real")
+
+        assert "Trigger" in detail
+        assert "Calendar" in detail
+        assert "2024-01-01 08:00" in detail
+        assert "30min" in detail
+        assert "daily" in detail
+        assert "powershell.exe -File C:\\scripts\\backup.ps1" in detail
+        assert "Last Run" in detail
+        assert "2024-01-02T03:04:05" in detail
+        assert "Return Code" in detail
+        assert "0x0 (STATUS_SUCCESS)" in detail
+        assert "VALID" in detail
+
+    def test_detail_renders_unparseable_return_code_verbatim(self):
+        row = {
+            "host": "DC01.DOMAIN.COM",
+            "path": "\\Task",
+            "type": "TASK",
+            "cred_return_code": "not-a-code",
+        }
+
+        detail = _generate_finding_detail(row, "task", "finding-bad-code")
+
+        assert "Return Code" in detail
+        assert "not-a-code" in detail
+
+    def test_credential_states_render_distinctly(self):
+        def detail_for(extra):
+            row = {
+                "host": "DC01.DOMAIN.COM",
+                "path": "\\Task",
+                "type": "TIER-0",
+                "runas": "DOMAIN\\Admin",
+                "credentials_hint": "stored_credentials",
+                **extra,
+            }
+            return _generate_finding_detail(row, "task", "finding-cred")
+
+        unknown = detail_for({"cred_status": "unknown", "cred_password_valid": False})
+        unknown_with_analysis = detail_for({
+            "cred_status": "unknown",
+            "cred_password_valid": False,
+            "password_analysis": "BAD: Password older than pwdLastSet",
+        })
+        blocked = detail_for({"cred_status": "blocked", "cred_password_valid": False})
+        invalid = detail_for({"cred_status": "invalid", "cred_password_valid": False})
+        stale = detail_for({"cred_status": "stale", "cred_password_valid": False})
+
+        assert "UNKNOWN" in unknown
+        assert "Invalid" not in unknown
+        assert "UNKNOWN" in unknown_with_analysis
+        assert "INVALID" not in unknown_with_analysis
+        assert "Invalid" not in unknown_with_analysis
+        assert "BAD: Password older than pwdLastSet" in unknown_with_analysis
+        assert "BLOCKED" in blocked
+        assert "Invalid" not in blocked
+        assert "INVALID (wrong password)" in invalid
+        assert "STALE (password changed after last successful run)" in stale
+        assert len({unknown, unknown_with_analysis, blocked, invalid, stale}) == 5
+
+    def test_unknown_and_blocked_do_not_add_outdated_factor(self):
+        def severity_for(extra):
+            row = {
+                "host": "DC01.DOMAIN.COM",
+                "path": "\\Task",
+                "type": "TIER-0",
+                "runas": "DOMAIN\\Admin",
+                "credentials_hint": "stored_credentials",
+                **extra,
+            }
+            return calculate_severity(row)
+
+        unknown = severity_for({"cred_status": "unknown", "cred_password_valid": False})
+        blocked = severity_for({"cred_status": "blocked", "cred_password_valid": False})
+        invalid = severity_for({"cred_status": "invalid", "cred_password_valid": False})
+
+        assert unknown.level == "HIGH"
+        assert "Password outdated/invalid" not in unknown.factors
+        assert any("unconfirmed" in f for f in unknown.factors)
+        assert blocked.level == "HIGH"
+        assert "Password outdated/invalid" not in blocked.factors
+        assert any("blocked" in f.lower() for f in blocked.factors)
+        assert invalid.level == "HIGH"
+        assert "Password outdated/invalid" in invalid.factors
+
+
+class TestAttackPathStoredCredentials:
+    """Attack Path Summary only claims stored credentials for rows that have them."""
+
+    def test_tier0_without_stored_credentials_not_claimed(self):
+        row = {
+            "host": "DC01.DOMAIN.COM",
+            "path": "\\Task",
+            "type": "TIER-0",
+            "runas": "DOMAIN\\Administrator",
+            "credentials_hint": "no_saved_credentials",
+        }
+        stats = calculate_statistics([row])
+        _, findings = generate_audit_summary([row])
+
+        summary = _generate_attack_path_summary(stats, findings)
+
+        assert "Domain Takeover" not in summary
+        assert "Administrator" not in summary
+
+    def test_mixed_tier0_only_lists_stored_credential_accounts(self):
+        stored = {
+            "host": "DC01.DOMAIN.COM",
+            "path": "\\AdminTask",
+            "type": "TIER-0",
+            "runas": "DOMAIN\\StoredAdmin",
+            "credentials_hint": "stored_credentials",
+        }
+        no_creds = {
+            "host": "WS01.DOMAIN.COM",
+            "path": "\\NoCredsTask",
+            "type": "TIER-0",
+            "runas": "DOMAIN\\NoCredsAdmin",
+            "credentials_hint": "no_saved_credentials",
+        }
+        stats = calculate_statistics([stored, no_creds])
+        _, findings = generate_audit_summary([stored, no_creds])
+
+        summary = _generate_attack_path_summary(stats, findings)
+
+        assert "Domain Takeover" in summary
+        assert "StoredAdmin" in summary
+        assert "NoCredsAdmin" not in summary
+        assert "with stored credentials" in summary
+
+    def test_priv_without_stored_credentials_not_claimed(self):
+        row = {
+            "host": "SRV01.DOMAIN.COM",
+            "path": "\\Task",
+            "type": "PRIV",
+            "runas": "DOMAIN\\PrivNoCreds",
+            "credentials_hint": "no_saved_credentials",
+        }
+        stats = calculate_statistics([row])
+        _, findings = generate_audit_summary([row])
+
+        summary = _generate_attack_path_summary(stats, findings)
+
+        assert "Lateral Movement" not in summary
+        assert "PrivNoCreds" not in summary
+
+
+class TestCanonicalUsernamePerformance:
+    """Username dedup uses a SAM index instead of an O(U^2) scan."""
+
+    def test_5000_unique_accounts_under_budget(self):
+        rows = [
+            {
+                "host": "DC01.DOMAIN.COM",
+                "path": f"\\Task{i}",
+                "type": "TIER-0",
+                "runas": f"DOMAIN\\user{i}",
+            }
+            for i in range(5000)
+        ]
+
+        start = time.perf_counter()
+        stats = calculate_statistics(rows)
+        elapsed = time.perf_counter() - start
+
+        assert len(stats.tier0_accounts) == 5000
+        assert elapsed < 1.5, f"calculate_statistics took {elapsed:.2f}s for 5000 accounts"

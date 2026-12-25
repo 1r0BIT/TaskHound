@@ -87,7 +87,7 @@ taskhound -u cloud.strife -p 'Buster$word97!' -d shinra.local -t reactor01.shinr
 
 When `--services` is used, you get:
 - Combined summary table showing both tasks and services
-- Separate CSV files: `taskhound_results.csv` (tasks) and `taskhound_services.csv` (services)
+- Separate CSV files: `taskhound_tasks.csv` (tasks) and `taskhound_services.csv` (services)
 - Separate OpenGraph files: `taskhound_opengraph.json` and `taskhound_services_opengraph.json`
 - HTML report includes both (if enabled)
 

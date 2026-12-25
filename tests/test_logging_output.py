@@ -1,4 +1,5 @@
 import io
+import os
 import sys
 import unittest
 from unittest.mock import MagicMock, patch
@@ -13,13 +14,23 @@ from taskhound.utils.logging import set_verbosity
 class TestLoggingOutput(unittest.TestCase):
 
     def setUp(self):
-        # Reset verbosity
+        # Reset verbosity and isolate debug env vars
         set_verbosity(False, False)
+        self._saved_env = {
+            name: os.environ.get(name) for name in ("DEBUG", "TASKHOUND_DEBUG")
+        }
+        for name in self._saved_env:
+            os.environ.pop(name, None)
         self.capturedOutput = io.StringIO()
         sys.stdout = self.capturedOutput
 
     def tearDown(self):
         sys.stdout = sys.__stdout__
+        for name, value in self._saved_env.items():
+            if value is None:
+                os.environ.pop(name, None)
+            else:
+                os.environ[name] = value
 
     @patch("taskhound.engine.online.smb_connect")
     @patch("taskhound.engine.online.crawl_tasks")
@@ -117,6 +128,76 @@ class TestLoggingOutput(unittest.TestCase):
         error("Error message")
         output = self.capturedOutput.getvalue()
         self.assertIn("Error message", output)
+
+    def test_verbosity_state_shared_with_console(self):
+        """logging and console must share one verbosity state (no duplicate flags)."""
+        from taskhound.utils import console
+        from taskhound.utils import logging as log_mod
+
+        set_verbosity(True, False)
+        self.assertTrue(console._is_verbose())
+        self.assertFalse(console._is_debug())
+        self.assertTrue(log_mod._VERBOSE)  # legacy read-only attribute
+        self.assertFalse(log_mod._DEBUG)
+
+        set_verbosity(False, True)
+        self.assertTrue(console._is_verbose())
+        self.assertTrue(console._is_debug())
+        self.assertTrue(log_mod._VERBOSE)
+        self.assertTrue(log_mod._DEBUG)
+
+        set_verbosity(False, False)
+        self.assertFalse(console._is_verbose())
+        self.assertFalse(console._is_debug())
+        self.assertFalse(log_mod._VERBOSE)
+        self.assertFalse(log_mod._DEBUG)
+        # set_verbosity must never write debug env vars
+        self.assertNotIn("DEBUG", os.environ)
+        self.assertNotIn("TASKHOUND_DEBUG", os.environ)
+
+    def test_good_and_info_honor_verbose_only(self):
+        """Logging good/info default to verbose-gated and honor verbose_only."""
+        from taskhound.utils import logging as log_mod
+
+        with patch("taskhound.utils.console.console") as mock_console:
+            # Default legacy behavior: verbose-gated when quiet
+            log_mod.good("quiet good")
+            log_mod.info("quiet info")
+            mock_console.print.assert_not_called()
+
+            # Explicit verbose_only=False prints unconditionally
+            log_mod.good("forced good", verbose_only=False)
+            log_mod.info("forced info", verbose_only=False)
+            self.assertEqual(mock_console.print.call_count, 2)
+
+            mock_console.reset_mock()
+            set_verbosity(True, False)
+            log_mod.good("verbose good", verbose_only=True)
+            log_mod.info("verbose info", verbose_only=True)
+            self.assertEqual(mock_console.print.call_count, 2)
+
+    def test_debug_env_enables_debug_output(self):
+        """DEBUG / TASKHOUND_DEBUG env vars enable debug output without set_verbosity."""
+        from taskhound.utils.logging import debug
+
+        for env_name in ("DEBUG", "TASKHOUND_DEBUG"):
+            with self.subTest(env=env_name):
+                set_verbosity(False, False)
+                os.environ[env_name] = "1"
+                try:
+                    with patch("taskhound.utils.console.console") as mock_console:
+                        debug("Debug from env")
+                        mock_console.print.assert_called_once()
+                finally:
+                    os.environ.pop(env_name, None)
+
+            # set_verbosity clears its own state without touching env vars
+            os.environ[env_name] = "1"
+            try:
+                set_verbosity(False, False)
+                self.assertEqual(os.environ[env_name], "1")
+            finally:
+                os.environ.pop(env_name, None)
 
 
 if __name__ == "__main__":

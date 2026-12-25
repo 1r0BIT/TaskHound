@@ -1,6 +1,7 @@
 """
 Tests for BloodHound connector module.
 """
+import json
 from unittest.mock import MagicMock, patch
 
 from taskhound.connectors.bloodhound import (
@@ -59,16 +60,14 @@ class TestSafeGetSam:
 class TestBloodHoundConnectorInit:
     """Tests for BloodHoundConnector initialization"""
 
-    def test_init_bhce(self):
-        """Should initialize BHCE connector"""
+    def test_init_connection(self):
+        """Should initialize connector"""
         connector = BloodHoundConnector(
-            bh_type="bhce",
             ip="192.168.1.1",
             username="admin",
             password="password"
         )
 
-        assert connector.bh_type == "bhce"
         assert connector.ip == "192.168.1.1"
         assert connector.username == "admin"
 
@@ -76,7 +75,6 @@ class TestBloodHoundConnectorInit:
     def test_init_with_api_key(self):
         """Should initialize with API key"""
         connector = BloodHoundConnector(
-            bh_type="bhce",
             ip="192.168.1.1",
             api_key="test_api_key",
             api_key_id="test_key_id"
@@ -88,7 +86,6 @@ class TestBloodHoundConnectorInit:
     def test_init_with_custom_timeout(self):
         """Should set custom timeout"""
         connector = BloodHoundConnector(
-            bh_type="bhce",
             ip="192.168.1.1",
             timeout=300
         )
@@ -98,7 +95,6 @@ class TestBloodHoundConnectorInit:
     def test_init_default_timeout(self):
         """Should set default timeout of 120"""
         connector = BloodHoundConnector(
-            bh_type="bhce",
             ip="192.168.1.1",
         )
 
@@ -107,7 +103,6 @@ class TestBloodHoundConnectorInit:
     def test_init_with_url_scheme(self):
         """Should handle URL with scheme"""
         connector = BloodHoundConnector(
-            bh_type="bhce",
             ip="https://bloodhound.domain.lab",
             username="admin",
             password="password"
@@ -123,7 +118,6 @@ class TestBloodHoundConnectorRunCypherQuery:
     def test_routes_to_bhce(self):
         """Should route BHCE to REST API method"""
         connector = BloodHoundConnector.__new__(BloodHoundConnector)
-        connector.bh_type = "bhce"
         connector.authenticator = MagicMock()
 
         mock_response = MagicMock()
@@ -143,7 +137,6 @@ class TestBloodHoundConnectorRunCypherQuery:
     def test_successful_query(self):
         """Should execute successful cypher query"""
         connector = BloodHoundConnector.__new__(BloodHoundConnector)
-        connector.bh_type = "bhce"
         connector.authenticator = MagicMock()
 
         mock_response = MagicMock()
@@ -159,7 +152,6 @@ class TestBloodHoundConnectorRunCypherQuery:
     def test_failed_query_returns_none(self):
         """Should return None on failed query"""
         connector = BloodHoundConnector.__new__(BloodHoundConnector)
-        connector.bh_type = "bhce"
         connector.authenticator = MagicMock()
 
         mock_response = MagicMock()
@@ -177,7 +169,6 @@ class TestBloodHoundConnectorRunCypherQuery:
         import requests
 
         connector = BloodHoundConnector.__new__(BloodHoundConnector)
-        connector.bh_type = "bhce"
         connector.authenticator = MagicMock()
 
         mock_response = requests.Response()
@@ -193,7 +184,6 @@ class TestBloodHoundConnectorRunCypherQuery:
     def test_handles_request_exception(self):
         """Should handle request exceptions gracefully"""
         connector = BloodHoundConnector.__new__(BloodHoundConnector)
-        connector.bh_type = "bhce"
         connector.authenticator = MagicMock()
         connector.authenticator.request.side_effect = Exception("Connection failed")
 
@@ -212,7 +202,6 @@ class TestBloodHoundConnectorConnectAndQuery:
     def test_routes_to_bhce(self, mock_query_bhce):
         """Should route to BHCE query method"""
         connector = BloodHoundConnector.__new__(BloodHoundConnector)
-        connector.bh_type = "bhce"
         mock_query_bhce.return_value = True
 
         result = connector.connect_and_query()
@@ -227,7 +216,6 @@ class TestBloodHoundConnectorConnectAndQuery:
     def test_handles_exception(self, mock_query_bhce):
         """Should handle exceptions gracefully"""
         connector = BloodHoundConnector.__new__(BloodHoundConnector)
-        connector.bh_type = "bhce"
         mock_query_bhce.side_effect = Exception("Connection failed")
 
         result = connector.connect_and_query()
@@ -244,7 +232,6 @@ class TestBloodHoundConnectorQueryBHCE:
         import requests
 
         connector = BloodHoundConnector.__new__(BloodHoundConnector)
-        connector.bh_type = "bhce"
         connector.ip = "192.168.1.1"
         connector.authenticator = MagicMock()
         connector.authenticator.request.side_effect = requests.exceptions.ConnectionError()
@@ -259,7 +246,6 @@ class TestBloodHoundConnectorQueryBHCE:
         import requests
 
         connector = BloodHoundConnector.__new__(BloodHoundConnector)
-        connector.bh_type = "bhce"
         connector.ip = "192.168.1.1"
         connector.authenticator = MagicMock()
         connector.authenticator.request.side_effect = requests.exceptions.Timeout()
@@ -272,7 +258,6 @@ class TestBloodHoundConnectorQueryBHCE:
     def test_version_check_failure(self):
         """Should return False if version check fails"""
         connector = BloodHoundConnector.__new__(BloodHoundConnector)
-        connector.bh_type = "bhce"
         connector.ip = "192.168.1.1"
         connector.authenticator = MagicMock()
 
@@ -291,7 +276,6 @@ class TestBloodHoundConnectorQueryBHCE:
         import requests
 
         connector = BloodHoundConnector.__new__(BloodHoundConnector)
-        connector.bh_type = "bhce"
         connector.users_data = {}
         connector.authenticator = MagicMock()
 
@@ -365,153 +349,170 @@ class TestGetAlternateProtocolUri:
         result = _get_alternate_protocol_uri("https://192.168.1.100:443")
         assert result == "http://192.168.1.100:443"
 
-    def test_bolt_returns_none(self):
-        """Should return None for bolt:// scheme (Legacy BloodHound)"""
-        result = _get_alternate_protocol_uri("bolt://localhost:7687")
-        assert result is None
-
     def test_unknown_scheme_returns_none(self):
         """Should return None for unknown schemes"""
         result = _get_alternate_protocol_uri("ftp://localhost:21")
         assert result is None
 
 
-class TestBloodHoundConnectorGetUserProperties:
-    """Tests for get_user_properties method - SID-first lookups."""
+class TestBloodHoundConnectorTimeoutInit:
+    """Timeout defaults and full URI preservation on the resolver connector."""
+
+    def test_none_timeout_falls_back_to_default(self):
+        connector = BloodHoundConnector(
+            ip="https://bh.example.com:9443",
+            timeout=None,
+        )
+
+        assert connector.timeout == 120
+        assert connector.authenticator.timeout == 120
+        assert connector.authenticator.base_url == "https://bh.example.com:9443"
+
+
+class TestBloodHoundConnectorGroupBatching:
+    """Group memberships are fetched in one batched Cypher query, not N+1."""
+
+    @staticmethod
+    def _response(payload):
+        response = MagicMock()
+        response.status_code = 200
+        response.text = json.dumps(payload)
+        response.json.return_value = payload
+        return response
 
     @patch.object(BloodHoundConnector, '__init__', lambda x, **kwargs: None)
-    @patch.object(BloodHoundConnector, 'run_cypher_query')
-    def test_query_by_sid_preferred(self, mock_query):
-        """Should query by SID (objectid) when provided."""
+    def test_query_bhce_batches_group_lookups(self):
         connector = BloodHoundConnector.__new__(BloodHoundConnector)
-        connector.bh_type = "bhce"
+        connector.users_data = {}
+        connector.authenticator = MagicMock()
+        connector.authenticator.base_url = "http://localhost:8080"
 
-        mock_query.return_value = {
+        comprehensive = {
             "data": {
                 "nodes": {
-                    "n1": {
-                        "objectId": "S-1-5-21-123-456-789-1001",
+                    "u1": {
+                        "kind": "User",
                         "properties": {
-                            "samaccountname": "adminuser",
-                            "pwdlastset": 1735689600,
-                            "lastlogon": 1735776000,
-                            "admincount": True,
-                            "enabled": True,
-                            "domain": "CORP.LOCAL",
+                            "objectid": "S-1-5-21-1001",
+                            "samaccountname": "alice",
+                            "highvalue": True,
+                        },
+                    },
+                    "u2": {
+                        "kind": "User",
+                        "properties": {
+                            "objectid": "S-1-5-21-1002",
+                            "samaccountname": "bob",
+                            "highvalue": True,
+                        },
+                    },
+                    "u3": {
+                        "kind": "User",
+                        "properties": {
+                            "objectid": "S-1-5-21-1003",
+                            "samaccountname": "carol",
+                            "highvalue": True,
+                        },
+                    },
+                }
+            }
+        }
+        groups = {
+            "data": {
+                "nodes": {
+                    "u1": {"kind": "User", "properties": {"samaccountname": "alice"}},
+                    "g1": {
+                        "kind": "Group",
+                        "properties": {"objectid": "S-1-5-21-512", "name": "Domain Admins"},
+                    },
+                },
+                "edges": [{"kind": "MemberOf", "source": "u1", "target": "g1"}],
+            }
+        }
+        connector.authenticator.request.side_effect = [
+            self._response({}),
+            self._response(comprehensive),
+            self._response(groups),
+        ]
+
+        with patch("taskhound.connectors.bloodhound.status"), \
+             patch("taskhound.connectors.bloodhound.info"), \
+             patch("taskhound.connectors.bloodhound.good"), \
+             patch("taskhound.connectors.bloodhound.warn"):
+            assert connector._query_bhce() is True
+
+        # version check + comprehensive query + ONE batched group query
+        assert connector.authenticator.request.call_count == 3
+        batch_query = connector.authenticator.request.call_args_list[2].args[2]["query"]
+        assert "IN [" in batch_query
+        assert "alice" in batch_query and "bob" in batch_query and "carol" in batch_query
+
+        assert connector.users_data["alice"]["groups"] == ["S-1-5-21-512"]
+        assert connector.users_data["alice"]["group_names"] == ["Domain Admins"]
+        assert connector.users_data["bob"]["groups"] == []
+        assert connector.users_data["carol"]["groups"] == []
+
+    @patch.object(BloodHoundConnector, '__init__', lambda x, **kwargs: None)
+    def test_get_user_groups_bhce_caches_per_username(self):
+        connector = BloodHoundConnector.__new__(BloodHoundConnector)
+        with patch.object(
+            connector,
+            "_get_users_groups_bhce",
+            return_value={"alice": (["S-1-5-21-512"], ["Domain Admins"])},
+        ) as batch:
+            first = connector._get_user_groups_bhce("Alice")
+            second = connector._get_user_groups_bhce("alice")
+
+        assert first == second == (["S-1-5-21-512"], ["Domain Admins"])
+        batch.assert_called_once()
+
+    @patch.object(BloodHoundConnector, '__init__', lambda x, **kwargs: None)
+    def test_single_user_groups_fallback_for_group_nodes_only(self):
+        connector = BloodHoundConnector.__new__(BloodHoundConnector)
+        connector.run_cypher_query = MagicMock(
+            return_value={
+                "data": {
+                    "nodes": {
+                        "g1": {
+                            "kind": "Group",
+                            "properties": {"objectid": "S-1-5-21-512", "name": "Domain Admins"},
                         }
                     }
                 }
             }
-        }
+        )
 
-        result = connector.get_user_properties("S-1-5-21-123-456-789-1001")
+        assert connector._get_user_groups_bhce("alice") == (
+            ["S-1-5-21-512"],
+            ["Domain Admins"],
+        )
 
-        assert result is not None
-        assert result["sid"] == "S-1-5-21-123-456-789-1001"
-        assert result["samaccountname"] == "adminuser"
-        assert result["admincount"] is True
-        # Verify SID query was used
-        call_args = mock_query.call_args[0][0]
-        assert "objectid" in call_args.lower()
-        assert "S-1-5-21-123-456-789-1001" in call_args.upper()
+
+class TestCrossDomainUserMemoization:
+    """Cross-domain validation is memoized per (domain, user) on the connector."""
 
     @patch.object(BloodHoundConnector, '__init__', lambda x, **kwargs: None)
-    @patch.object(BloodHoundConnector, 'run_cypher_query')
-    def test_query_by_upn(self, mock_query):
-        """Should query by UPN when @ is present."""
+    def test_validate_and_resolve_memoized_per_domain_user(self):
         connector = BloodHoundConnector.__new__(BloodHoundConnector)
-        connector.bh_type = "bhce"
+        with patch.object(
+            connector,
+            "query_domain_by_netbios",
+            return_value={"name": "OTHER.LAB", "objectid": "S-1-5-21-9"},
+        ) as query_domain, patch.object(
+            connector,
+            "query_user_by_upn",
+            return_value={"name": "ADMIN@OTHER.LAB", "objectid": "S-1-5-21-9-500", "node_id": "n1"},
+        ) as query_user:
+            first = connector.validate_and_resolve_cross_domain_user("OTHER", "ADMIN")
+            second = connector.validate_and_resolve_cross_domain_user("other", "admin")
 
-        mock_query.return_value = {
-            "data": {
-                "nodes": {
-                    "n1": {
-                        "objectId": "S-1-5-21-123-456-789-1001",
-                        "properties": {
-                            "samaccountname": "admin",
-                            "pwdlastset": 1735689600,
-                            "domain": "CORP.LOCAL",
-                        }
-                    }
-                }
-            }
-        }
+            assert first == second
+            assert first["name"] == "ADMIN@OTHER.LAB"
+            query_domain.assert_called_once()
+            query_user.assert_called_once()
 
-        result = connector.get_user_properties("admin@corp.local")
+            connector.validate_and_resolve_cross_domain_user("OTHER", "OTHERUSER")
 
-        assert result is not None
-        # Verify UPN query was used (toLower(u.name))
-        call_args = mock_query.call_args[0][0]
-        assert "u.name" in call_args.lower()
-
-    @patch.object(BloodHoundConnector, '__init__', lambda x, **kwargs: None)
-    @patch.object(BloodHoundConnector, 'run_cypher_query')
-    def test_query_by_domain_user(self, mock_query):
-        """Should query by domain+sam when DOMAIN\\user format."""
-        connector = BloodHoundConnector.__new__(BloodHoundConnector)
-        connector.bh_type = "bhce"
-
-        mock_query.return_value = {
-            "data": {
-                "nodes": {
-                    "n1": {
-                        "objectId": "S-1-5-21-123-456-789-1001",
-                        "properties": {
-                            "samaccountname": "admin",
-                            "pwdlastset": 1735689600,
-                            "domain": "CORP.LOCAL",
-                        }
-                    }
-                }
-            }
-        }
-
-        result = connector.get_user_properties("CORP\\admin")
-
-        assert result is not None
-        # Verify both domain and sam are in query
-        call_args = mock_query.call_args[0][0]
-        assert "samaccountname" in call_args.lower()
-        assert "domain" in call_args.lower()
-        assert "CORP" in call_args.upper()
-
-    @patch.object(BloodHoundConnector, '__init__', lambda x, **kwargs: None)
-    @patch.object(BloodHoundConnector, 'run_cypher_query')
-    def test_plain_username_uses_limit(self, mock_query):
-        """Plain username query should use LIMIT 1 due to cross-domain risk."""
-        connector = BloodHoundConnector.__new__(BloodHoundConnector)
-        connector.bh_type = "bhce"
-
-        mock_query.return_value = {"data": {"nodes": {}}}
-
-        connector.get_user_properties("admin")
-
-        # Verify LIMIT 1 is used for plain username (ambiguous)
-        call_args = mock_query.call_args[0][0]
-        assert "LIMIT 1" in call_args
-
-    @patch.object(BloodHoundConnector, '__init__', lambda x, **kwargs: None)
-    @patch.object(BloodHoundConnector, 'run_cypher_query')
-    def test_returns_none_when_not_found(self, mock_query):
-        """Should return None when user not found."""
-        connector = BloodHoundConnector.__new__(BloodHoundConnector)
-        connector.bh_type = "bhce"
-
-        mock_query.return_value = {"data": {"nodes": {}}}
-
-        result = connector.get_user_properties("S-1-5-21-123-456-789-9999")
-
-        assert result is None
-
-    @patch.object(BloodHoundConnector, '__init__', lambda x, **kwargs: None)
-    @patch.object(BloodHoundConnector, 'run_cypher_query')
-    def test_handles_exception(self, mock_query):
-        """Should handle exceptions gracefully."""
-        connector = BloodHoundConnector.__new__(BloodHoundConnector)
-        connector.bh_type = "bhce"
-
-        mock_query.side_effect = Exception("Connection error")
-
-        result = connector.get_user_properties("S-1-5-21-123-456-789-1001")
-
-        assert result is None
+        # A different user is a distinct cache key.
+        assert query_domain.call_count == 2
+        assert query_user.call_count == 2

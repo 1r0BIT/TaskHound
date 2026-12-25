@@ -355,6 +355,99 @@ def _create_principal_id(runas_user: str, local_domain: str, task: dict, bh_conn
         return f"{user.upper()}@{local_domain}"
 
 
+def _make_edge(
+    start_node: str,
+    end_node: str,
+    kind: str,
+    start_match_by: str,
+    end_match_by: str,
+) -> Edge:
+    """Build an OpenGraph edge with the given match strategy on each endpoint."""
+    return Edge(
+        start_node=start_node,
+        end_node=end_node,
+        kind=kind,
+        start_match_by=start_match_by,
+        end_match_by=end_match_by,
+    )
+
+
+def _add_computer_edge(
+    edges: list[Edge],
+    skipped: dict[str, int],
+    *,
+    hostname: str,
+    end_node: str,
+    kind: str,
+    computer_map: dict[str, tuple[str, str, str] | None],
+    allow_orphans: bool,
+    name_fallback_on_missing_sid: bool = False,
+) -> bool:
+    """Append ``Computer -> end_node`` matching by resolved SID, or by name when orphaned.
+
+    Returns True when an edge was appended, False when the computer was missing and
+    orphans are disabled (``skipped["computers"]`` is incremented in that case).
+    """
+    computer_info = computer_map.get(hostname)
+    if computer_info is None:
+        if not allow_orphans:
+            skipped["computers"] += 1
+            return False
+        debug(f"Creating orphaned edge for missing computer: {hostname}")
+        edges.append(_make_edge(hostname, end_node, kind, "name", "id"))
+        return True
+
+    _, computer_sid, *_ = computer_info
+    if computer_sid:
+        debug(f"Using id (objectid) for Computer: {hostname} → {computer_sid}")
+        edges.append(_make_edge(computer_sid, end_node, kind, "id", "id"))
+        return True
+
+    if allow_orphans or name_fallback_on_missing_sid:
+        debug(f"No objectid for {hostname}, falling back to name matching")
+        edges.append(_make_edge(hostname, end_node, kind, "name", "id"))
+        return True
+    return False
+
+
+def _add_runs_as_edge(
+    edges: list[Edge],
+    skipped: dict[str, int],
+    *,
+    start_node: str,
+    principal_id: str,
+    user_map: dict[str, tuple[str, str, str] | None],
+    allow_orphans: bool,
+    name_fallback_on_missing_sid: bool = False,
+) -> bool:
+    """Append ``start_node -> User(principal_id)`` matching by resolved SID, else by name.
+
+    Returns True when an edge was appended, False when the user was missing and
+    orphans are disabled (``skipped["users"]`` is incremented in that case).
+    """
+    user_info = user_map.get(principal_id)
+    if not user_info:
+        if not allow_orphans:
+            skipped["users"] += 1
+            return False
+        debug(f"Creating orphaned edge for missing user: {principal_id}")
+        edges.append(_make_edge(start_node, principal_id, EDGE_RUNS_AS, "id", "name"))
+        return True
+
+    _, user_sid, *rest = user_info
+    if user_sid:
+        resolved_name = rest[0] if rest else principal_id
+        debug(f"Using id (objectid) for User: {resolved_name} → {user_sid}")
+        edges.append(_make_edge(start_node, user_sid, EDGE_RUNS_AS, "id", "id"))
+        return True
+
+    if allow_orphans or name_fallback_on_missing_sid:
+        debug(f"No objectid for {principal_id}, falling back to name matching")
+        edges.append(_make_edge(start_node, principal_id, EDGE_RUNS_AS, "id", "name"))
+        return True
+    return False
+
+
 def _create_relationship_edges(
     task: dict,
     computer_map: dict[str, tuple[str, str, str] | None],
@@ -370,7 +463,7 @@ def _create_relationship_edges(
 
     :param netbios_name: NetBIOS domain name for accurate domain comparison
     """
-    edges = []
+    edges: list[Edge] = []
     skipped = {"computers": 0, "users": 0}
 
     hostname = (task.get("host") or "").strip().upper()
@@ -378,7 +471,6 @@ def _create_relationship_edges(
     runas_user = (task.get("runas") or "").strip()
 
     fqdn_domain = extract_domain_from_fqdn(hostname)
-
     debug(f"Creating edges for {task_path} on {hostname}. Allow orphans: {allow_orphans}")
 
     if not hostname or hostname == "UNKNOWN_HOST":
@@ -387,145 +479,44 @@ def _create_relationship_edges(
     # Create deterministic ID for the task node (must match _create_task_node)
     task_object_id = _create_task_object_id(hostname, task_path)
 
-    # 1. Create (Computer)-[TH_HasTask]->(TH_ScheduledTask) edge
-    edge_kind = EDGE_HAS_TASK
-    if task.get("credentials_hint") == "stored_credentials":
-        edge_kind = EDGE_HAS_TASK_WITH_CREDS
-
-    computer_object_id = None
-    computer_match_by = "name"  # Default fallback
-
-    if hostname in computer_map:
-        node_info = computer_map[hostname]
-        debug(f"Computer {hostname} in map: {node_info}")
-
-        if node_info is None:
-            # Computer was queried but not found in BloodHound
-            if not allow_orphans:
-                warn(f"Skipping {edge_kind} edge: Computer '{hostname}' not found in BloodHound")
-                warn(f"  Task: {task_path}")
-                warn("  Use --allow-orphans to create edges to missing nodes")
-                skipped["computers"] += 1
-                # Don't create this edge
-            else:
-                # Fallback for orphaned mode
-                debug(f"Creating orphaned edge for missing computer: {hostname}")
-                has_task_edge = Edge(
-                    start_node=hostname,
-                    end_node=task_object_id,
-                    kind=edge_kind,
-                    start_match_by="name",
-                    end_match_by="id"
-                )
-                edges.append(has_task_edge)
-        else:
-            # Node exists in BloodHound
-            node_id, object_id, *rest = node_info
-            if object_id:  # If we have an objectid (SID)
-                computer_object_id = object_id
-                computer_match_by = "id"  # match_by='id' looks for node where id property == object_id (SID)
-                debug(f"Using id (objectid) for Computer: {hostname} → {object_id}")
-            else:
-                debug(f"No objectid for {hostname}, falling back to name matching")
-
-            has_task_edge = Edge(
-                start_node=computer_object_id if computer_object_id else hostname,
-                end_node=task_object_id,
-                kind=edge_kind,
-                start_match_by=computer_match_by,
-                end_match_by="id"
-            )
-            debug(f"Created {edge_kind} edge: {hostname} → {task_path} (match_by={computer_match_by})")
-            edges.append(has_task_edge)
+    # 1. (Computer)-[TH_HasTask]->(TH_ScheduledTask)
+    edge_kind = (
+        EDGE_HAS_TASK_WITH_CREDS
+        if task.get("credentials_hint") == "stored_credentials"
+        else EDGE_HAS_TASK
+    )
+    if _add_computer_edge(
+        edges,
+        skipped,
+        hostname=hostname,
+        end_node=task_object_id,
+        kind=edge_kind,
+        computer_map=computer_map,
+        allow_orphans=allow_orphans,
+        name_fallback_on_missing_sid=True,
+    ):
+        debug(f"Created {edge_kind} edge: {hostname} → {task_path}")
     else:
-        debug(f"Computer {hostname} NOT in map")
-        # Computer not in map - wasn't queried (shouldn't happen in normal flow)
-        if not allow_orphans:
-            warn(f"Computer '{hostname}' not in resolution map - skipping {edge_kind} edge")
-            skipped["computers"] += 1
-        else:
-            # Fallback for orphaned mode
-            has_task_edge = Edge(
-                start_node=hostname,
-                end_node=task_object_id,
-                kind=edge_kind,
-                start_match_by="name",
-                end_match_by="id"
-            )
-            edges.append(has_task_edge)
+        warn(f"Skipping {edge_kind} edge: Computer '{hostname}' not found in BloodHound")
+        warn(f"  Task: {task_path}")
+        warn("  Use --allow-orphans to create edges to missing nodes")
 
-    # 2. Create (ScheduledTask)-[RunsAs]->(Principal) edge
-    # Use helper function to create principal ID with proper filtering
-    principal_id = _create_principal_id(runas_user, fqdn_domain, task, bh_connector, local_netbios=netbios_name)
-
-    if principal_id:
-        # Prefer id (objectid/SID) matching, fall back to name matching
-        # Note: In BloodHound, a node's 'id' property IS the objectid (SID for users/computers)
-        user_object_id = None
-        user_match_by = "name"  # Default fallback
-
-        if user_map and principal_id in user_map:
-            node_info = user_map[principal_id]
-
-            if node_info is None:
-                # User was queried but not found in BloodHound
-                if not allow_orphans:
-                    warn(f"Skipping RunsAs edge: User '{principal_id}' not found in BloodHound")
-                    warn(f"  Task: {task_path}")
-                    warn("  Use --allow-orphans to create edges to missing nodes")
-                    skipped["users"] += 1
-                    # Don't create this edge
-                else:
-                    # User opted in to orphaned edges - use name matching
-                    debug(f"Creating orphaned edge for missing user: {principal_id}")
-                    runs_as_edge = Edge(
-                        start_node=task_object_id,
-                        end_node=principal_id,
-                        kind=EDGE_RUNS_AS,
-                        start_match_by="id",
-                        end_match_by="name"
-                    )
-                    edges.append(runs_as_edge)
-            else:
-                # User exists in BloodHound
-                node_id, object_id, *rest = node_info
-                # Extract resolved name if available (3rd element in tuple)
-                resolved_name = rest[0] if rest else None
-                if object_id:  # If we have an objectid (SID)
-                    user_object_id = object_id
-                    user_match_by = "id"  # match_by='id' looks for node where id property == object_id (SID)
-                    # Show resolved name alongside SID for better readability
-                    display_name = resolved_name if resolved_name else principal_id
-                    debug(f"Using id (objectid) for User: {display_name} → {object_id}")
-                else:
-                    debug(f"No objectid for {principal_id}, falling back to name matching")
-
-                runs_as_edge = Edge(
-                    start_node=task_object_id,
-                    end_node=user_object_id if user_object_id else principal_id,
-                    kind=EDGE_RUNS_AS,
-                    start_match_by="id",
-                    end_match_by=user_match_by
-                )
-                # Show resolved name in edge creation log for clarity
-                edge_display = resolved_name if resolved_name else principal_id
-                debug(f"Created RunsAs edge: {task_path} → {edge_display} (match_by={user_match_by})")
-                edges.append(runs_as_edge)
-        else:
-            # User not in map - wasn't queried (shouldn't happen in normal flow)
-            if not allow_orphans:
-                warn(f"User '{principal_id}' not in resolution map - skipping RunsAs edge")
-                skipped["users"] += 1
-            else:
-                # Fallback for orphaned mode
-                runs_as_edge = Edge(
-                    start_node=task_object_id,
-                    end_node=principal_id,
-                    kind=EDGE_RUNS_AS,
-                    start_match_by="id",
-                    end_match_by="name"
-                )
-                edges.append(runs_as_edge)
+    # 2. (ScheduledTask)-[RunsAs]->(Principal)
+    principal_id = _create_principal_id(
+        runas_user, fqdn_domain, task, bh_connector, local_netbios=netbios_name
+    )
+    if principal_id and not _add_runs_as_edge(
+        edges,
+        skipped,
+        start_node=task_object_id,
+        principal_id=principal_id,
+        user_map=user_map,
+        allow_orphans=allow_orphans,
+        name_fallback_on_missing_sid=True,
+    ):
+        warn(f"Skipping RunsAs edge: User '{principal_id}' not found in BloodHound")
+        warn(f"  Task: {task_path}")
+        warn("  Use --allow-orphans to create edges to missing nodes")
 
     return edges, skipped
 
@@ -553,7 +544,7 @@ def resolve_object_ids_chunked(
         user_names: Set of user names in USER@DOMAIN.TLD format (e.g., {"ADMIN@CORP.LOCAL"})
         bh_connector: BloodHoundConnector instance for API queries
         ldap_config: Optional LDAP configuration for fallback
-                    Expected keys: domain, dc_ip, username, password, hashes, kerberos
+                    Expected keys: domain, dc_ip, username, password, hashes, kerberos, aes_key
         chunk_size: Number of items per WHERE IN clause (default: 10)
         computer_sids: Optional mapping of FQDN→SID from SMB connections (preferred!)
                       Example: {"DC.CORP.LOCAL": "S-1-5-21-...-1000"}
@@ -581,7 +572,12 @@ def resolve_object_ids_chunked(
         """Run `MATCH (n:{node_type}) WHERE n.{field} IN [...] RETURN n` and return its BHCE nodes map."""
         values_str = ', '.join([f'"{v}"' for v in values])
         query = f'MATCH (n:{node_type}) WHERE n.{field} IN [{values_str}] RETURN n'
-        data = bh_connector.run_cypher_query(query)
+        try:
+            data = bh_connector.run_cypher_query(query)
+        except Exception as e:
+            warn(f"BloodHound API query failed: {e}")
+            debug(traceback.format_exc())
+            return {}
         return (data or {}).get("data", {}).get("nodes", {})
 
     def _query_bloodhound_with_sid_validation(names_with_sids: dict[str, str], node_type: str) -> dict[str, tuple[str, str, str]]:
@@ -601,61 +597,50 @@ def resolve_object_ids_chunked(
             Mapping of name→(node_id, objectId)
             Example: {"DC.CORP.LOCAL": ("19", "S-1-5-21-...-1000")}
         """
-        mapping = {}
-
         if not names_with_sids:
             return {}
 
+        debug(f"Querying {node_type} chunk with SID validation: {len(names_with_sids)} items")
+        nodes = _fetch_nodes(node_type, "name", list(names_with_sids.keys()))
+        if not nodes:
+            return {}
+
         try:
-            debug(f"Querying {node_type} chunk with SID validation: {len(names_with_sids)} items")
+            mapping = {}
+            # Group nodes by name to detect duplicates
+            nodes_by_name: dict[str, list[tuple[str, str, str]]] = {}
+            for node_id, node in nodes.items():
+                name = node.get("label")
+                object_id = node.get("objectId")
+                nodes_by_name.setdefault(name, []).append((node_id, object_id, name))
 
-            nodes = _fetch_nodes(node_type, "name", list(names_with_sids.keys()))
+            # Process each name and validate SID
+            for name, expected_sid in names_with_sids.items():
+                node_list = nodes_by_name.get(name, [])
+                if not node_list:
+                    debug(f"No {node_type} node found for {name}")
+                    continue
 
-            if nodes:
-                # Group nodes by name to detect duplicates
-                nodes_by_name: dict[str, list[tuple[str, str, str]]] = {}
-                for node_id, node in nodes.items():
-                    name = node.get("label")
-                    object_id = node.get("objectId")
+                if len(node_list) > 1:
+                    # DUPLICATE NAMES DETECTED!
+                    warn(f"[!] Duplicate {node_type} nodes found for {name}: {len(node_list)} nodes")
+                    warn(f"   Node IDs: {[n[0] for n in node_list]}")
+                    warn(f"   SIDs: {[n[1] for n in node_list]}")
 
-                    if name not in nodes_by_name:
-                        nodes_by_name[name] = []
-                    nodes_by_name[name].append((node_id, object_id, name))
+                matched_node = next(
+                    (n for n in node_list if n[1] == expected_sid), None
+                )
+                if matched_node:
+                    mapping[name] = matched_node
+                    debug(f"[+] Validated {name} → node_id={matched_node[0]}, SID={matched_node[1]}")
+                else:
+                    # SID mismatch - wrong computer!
+                    warn(f"[!] SID mismatch for {name}:")
+                    warn(f"   Expected SID: {expected_sid}")
+                    warn(f"   BloodHound returned: {[n[1] for n in node_list]}")
+                    warn("   Skipping this node (possible stale data or wrong computer)")
 
-                # Process each name and validate SID
-                for name, expected_sid in names_with_sids.items():
-                    node_list = nodes_by_name.get(name, [])
-
-                    if len(node_list) == 0:
-                        debug(f"No {node_type} node found for {name}")
-                        continue
-
-                    if len(node_list) > 1:
-                        # DUPLICATE NAMES DETECTED!
-                        warn(f"[!] Duplicate {node_type} nodes found for {name}: {len(node_list)} nodes")
-                        warn(f"   Node IDs: {[n[0] for n in node_list]}")
-                        warn(f"   SIDs: {[n[1] for n in node_list]}")
-
-                    # Find node with matching SID
-                    matched_node = None
-                    for node_id, object_id, node_name in node_list:
-                        if object_id == expected_sid:
-                            matched_node = (node_id, object_id, node_name)
-                            break
-
-                    if matched_node:
-                        mapping[name] = matched_node
-                        debug(f"[+] Validated {name} → node_id={matched_node[0]}, SID={matched_node[1]}")
-                    else:
-                        # SID mismatch - wrong computer!
-                        warn(f"[!] SID mismatch for {name}:")
-                        warn(f"   Expected SID: {expected_sid}")
-                        warn(f"   BloodHound returned: {[n[1] for n in node_list]}")
-                        warn("   Skipping this node (possible stale data or wrong computer)")
-
-                return mapping
-            else:
-                return {}
+            return mapping
         except Exception as e:
             warn(f"Error querying BloodHound with SID validation: {e}")
             debug(traceback.format_exc())
@@ -674,31 +659,18 @@ def resolve_object_ids_chunked(
             Example: {"DC01.DOMAIN.LOCAL": ("19", "S-1-5-21-...-1000")}
         """
         mapping = {}
+        debug(f"Querying {node_type} chunk: {len(names)} items")
 
-        try:
-            debug(f"Querying {node_type} chunk: {len(names)} items")
+        # Nodes are returned as dict keyed by node ID (THIS is the graph database ID!)
+        for node_id, node in _fetch_nodes(node_type, "name", names).items():
+            # Properties are at top level of node, not nested
+            name = node.get("label")  # 'label' contains the name
+            object_id = node.get("objectId")  # 'objectId' not 'objectid'
+            if name and object_id:
+                mapping[name] = (node_id, object_id, name)  # Return BOTH IDs + Name
+                debug(f"Resolved {name} → node_id={node_id}, objectId={object_id}")
 
-            nodes = _fetch_nodes(node_type, "name", names)
-
-            if nodes:
-                # Nodes are returned as dict keyed by node ID (THIS is the graph database ID!)
-                for node_id, node in nodes.items():
-                    # Properties are at top level of node, not nested
-                    name = node.get("label")  # 'label' contains the name
-                    object_id = node.get("objectId")  # 'objectId' not 'objectid'
-
-                    if name and object_id:
-                        mapping[name] = (node_id, object_id, name)  # Return BOTH IDs + Name
-                        debug(f"Resolved {name} → node_id={node_id}, objectId={object_id}")
-
-                return mapping
-            else:
-                return {}
-
-        except Exception as e:
-            warn(f"BloodHound API query failed: {e}")
-            debug(traceback.format_exc())
-            return {}
+        return mapping
 
     def _query_bloodhound_by_sid_chunk(sids: list[str], node_type: str) -> dict[str, tuple[str, str, str]]:
         """
@@ -713,28 +685,16 @@ def resolve_object_ids_chunked(
             Example: {"S-1-5-21-...": ("19", "S-1-5-21-...")}
         """
         mapping = {}
+        debug(f"Querying {node_type} chunk by SID: {len(sids)} items")
 
-        try:
-            debug(f"Querying {node_type} chunk by SID: {len(sids)} items")
+        for node_id, node in _fetch_nodes(node_type, "objectid", sids).items():
+            object_id = node.get("objectId")
+            name = node.get("label")
+            if object_id:
+                mapping[object_id] = (node_id, object_id, name)
+                debug(f"Resolved SID {object_id} → node_id={node_id}, name={name}")
 
-            nodes = _fetch_nodes(node_type, "objectid", sids)
-
-            if nodes:
-                for node_id, node in nodes.items():
-                    object_id = node.get("objectId")
-                    name = node.get("label")
-                    if object_id:
-                        mapping[object_id] = (node_id, object_id, name)
-                        debug(f"Resolved SID {object_id} → node_id={node_id}, name={name}")
-
-                return mapping
-            else:
-                return {}
-
-        except Exception as e:
-            warn(f"BloodHound API query failed: {e}")
-            debug(traceback.format_exc())
-            return {}
+        return mapping
 
     def _ldap_fallback(names: list[str], is_computer: bool) -> dict[str, tuple[str, str, str]]:
         """
@@ -769,7 +729,8 @@ def resolve_object_ids_chunked(
                     username=ldap_config.get("username"),
                     password=ldap_config.get("password"),
                     hashes=ldap_config.get("hashes"),
-                    kerberos=ldap_config.get("kerberos", False)
+                    kerberos=ldap_config.get("kerberos", False),
+                    aes_key=ldap_config.get("aes_key"),
                 )
 
                 if sid:
@@ -782,6 +743,41 @@ def resolve_object_ids_chunked(
                 warn(f"LDAP fallback error for {name}: {e}")
 
         return mapping
+
+    def _resolve_names(names: set[str], node_type: str, is_computer: bool, target_map: dict) -> None:
+        """Resolve names by BloodHound API in chunks, with LDAP fallback and missing markers."""
+        kind = "computers" if is_computer else "users"
+        chunks = _chunk_list(names, chunk_size)
+        for i, chunk in enumerate(chunks, 1):
+            debug(f"Processing {node_type.lower()} name chunk {i}/{len(chunks)}")
+
+            chunk_mapping = _query_bloodhound_chunk(chunk, node_type)
+            target_map.update(chunk_mapping)
+            if cache:
+                for name, val in chunk_mapping.items():
+                    cache.set("principals", name, val)
+
+            missing_names = set(chunk) - set(chunk_mapping.keys())
+            if not missing_names:
+                info(f"Chunk {i}/{len(chunks)}: {len(chunk_mapping)}/{len(chunk)} resolved via API")
+                continue
+
+            info(f"Chunk {i}/{len(chunks)}: {len(chunk_mapping)}/{len(chunk)} resolved via API, {len(missing_names)} missing")
+            if ldap_config:
+                fallback_mapping = _ldap_fallback(list(missing_names), is_computer=is_computer)
+                target_map.update(fallback_mapping)
+                if cache:
+                    for name, val in fallback_mapping.items():
+                        cache.set("principals", name, val)
+                still_missing = missing_names - set(fallback_mapping.keys())
+                if still_missing:
+                    warn(f"Could not resolve {kind}: {', '.join(sorted(still_missing))}")
+                    for missing_name in still_missing:
+                        target_map[missing_name] = None
+            else:
+                warn(f"No LDAP config for fallback. Missing {kind}: {', '.join(sorted(missing_names))}")
+                for missing_name in missing_names:
+                    target_map[missing_name] = None
 
     # Process computers in chunks
     if computer_names:
@@ -836,57 +832,11 @@ def resolve_object_ids_chunked(
                 # Fall back to name-based lookup WITHOUT validation for computers without SIDs
                 if computers_without_sids:
                     info(f"Using name-based lookup for {len(computers_without_sids)} computers (no SID for validation)")
-                    computer_chunks = _chunk_list(computers_without_sids, chunk_size)
-                else:
-                    computer_chunks = []
+                    _resolve_names(computers_without_sids, "Computer", True, computer_sid_map)
             else:
                 # No SIDs available, use traditional name-based lookup
                 info("No computer SIDs available - using name-based lookup (may have duplicates)")
-                computer_chunks = _chunk_list(remaining_computers, chunk_size)
-
-            # Process any remaining computers via name-based lookup
-            for i, chunk in enumerate(computer_chunks, 1):
-                debug(f"Processing computer name chunk {i}/{len(computer_chunks)}")
-
-                # Try BloodHound API by name
-                chunk_mapping = _query_bloodhound_chunk(chunk, "Computer")
-                computer_sid_map.update(chunk_mapping)
-
-                # Cache API results
-                if cache:
-                    for name, val in chunk_mapping.items():
-                        cache.set("principals", name, val)
-
-                # Find missing entries
-                resolved_names = set(chunk_mapping.keys())
-                missing_names = set(chunk) - resolved_names
-
-                if missing_names:
-                    info(f"Chunk {i}/{len(computer_chunks)}: {len(chunk_mapping)}/{len(chunk)} resolved via API, {len(missing_names)} missing")
-
-                    # Try LDAP fallback for missing entries
-                    if ldap_config:
-                        fallback_mapping = _ldap_fallback(list(missing_names), is_computer=True)
-                        computer_sid_map.update(fallback_mapping)
-
-                        # Cache LDAP results
-                        if cache:
-                            for name, val in fallback_mapping.items():
-                                cache.set("principals", name, val)
-
-                        still_missing = missing_names - set(fallback_mapping.keys())
-                        if still_missing:
-                            warn(f"Could not resolve computers: {', '.join(sorted(still_missing))}")
-                            # Mark missing computers as None so we can detect them later
-                            for missing_name in still_missing:
-                                computer_sid_map[missing_name] = None
-                    else:
-                        warn(f"No LDAP config for fallback. Missing computers: {', '.join(sorted(missing_names))}")
-                        # Mark missing computers as None so we can detect them later
-                        for missing_name in missing_names:
-                            computer_sid_map[missing_name] = None
-                else:
-                    info(f"Chunk {i}/{len(computer_chunks)}: {len(chunk_mapping)}/{len(chunk)} resolved via API")
+                _resolve_names(remaining_computers, "Computer", True, computer_sid_map)
 
     # Process users in chunks
     if user_names:
@@ -938,50 +888,7 @@ def resolve_object_ids_chunked(
 
             # Resolve Names
             if names_to_resolve:
-                user_chunks = _chunk_list(names_to_resolve, chunk_size)
-
-                for i, chunk in enumerate(user_chunks, 1):
-                    debug(f"Processing user chunk {i}/{len(user_chunks)}")
-
-                    # Try BloodHound API first
-                    chunk_mapping = _query_bloodhound_chunk(chunk, "User")
-                    user_sid_map.update(chunk_mapping)
-
-                    # Cache API results
-                    if cache:
-                        for name, val in chunk_mapping.items():
-                            cache.set("principals", name, val)
-
-                    # Find missing entries
-                    resolved_names = set(chunk_mapping.keys())
-                    missing_names = set(chunk) - resolved_names
-
-                    if missing_names:
-                        info(f"Chunk {i}/{len(user_chunks)}: {len(chunk_mapping)}/{len(chunk)} resolved via API, {len(missing_names)} missing")
-
-                        # Try LDAP fallback for missing entries
-                        if ldap_config:
-                            fallback_mapping = _ldap_fallback(list(missing_names), is_computer=False)
-                            user_sid_map.update(fallback_mapping)
-
-                            # Cache LDAP results
-                            if cache:
-                                for name, val in fallback_mapping.items():
-                                    cache.set("principals", name, val)
-
-                            still_missing = missing_names - set(fallback_mapping.keys())
-                            if still_missing:
-                                warn(f"Could not resolve users: {', '.join(sorted(still_missing))}")
-                                # Mark missing users as None so we can detect them later
-                                for missing_name in still_missing:
-                                    user_sid_map[missing_name] = None
-                        else:
-                            warn(f"No LDAP config for fallback. Missing users: {', '.join(sorted(missing_names))}")
-                            # Mark missing users as None so we can detect them later
-                            for missing_name in missing_names:
-                                user_sid_map[missing_name] = None
-                    else:
-                        info(f"Chunk {i}/{len(user_chunks)}: {len(chunk_mapping)}/{len(chunk)} resolved via API")
+                _resolve_names(names_to_resolve, "User", False, user_sid_map)
 
     good(f"Resolution complete: {len(computer_sid_map)} computers, {len(user_sid_map)} users")
     return computer_sid_map, user_sid_map
@@ -1093,8 +1000,6 @@ def _create_service_edges(
     - TH_HasServiceWithStoredCreds: Computer → TH_WindowsService (all domain-account services)
     - TH_RunsAs: TH_WindowsService → User
     """
-    from bhopengraph import Edge
-
     edges: list[Edge] = []
     skipped = {"computers": 0, "users": 0}
 
@@ -1106,76 +1011,36 @@ def _create_service_edges(
         return edges, skipped
 
     service_id = _create_service_object_id(hostname, service_name)
-
     debug(f"Creating service edges for {service_name} on {hostname}. Allow orphans: {allow_orphans}")
 
     # Edge: Computer → WindowsService (HasServiceWithStoredCreds)
-    computer_info = computer_map.get(hostname)
-    if computer_info:
-        _, computer_sid, *_ = computer_info
-        if computer_sid:
-            debug(f"Using id (objectid) for Computer: {hostname} → {computer_sid}")
-            edges.append(Edge(
-                start_node=computer_sid,
-                end_node=service_id,
-                kind=EDGE_HAS_SERVICE_WITH_CREDS,
-                start_match_by="id",
-                end_match_by="id",
-            ))
-            debug(f"Created HasServiceWithStoredCreds edge: {hostname} → {service_name} (match_by=id)")
-    elif allow_orphans:
-        debug(f"Creating orphaned edge for missing computer: {hostname}")
-        edges.append(Edge(
-            start_node=hostname,
-            end_node=service_id,
-            kind=EDGE_HAS_SERVICE_WITH_CREDS,
-            start_match_by="name",
-            end_match_by="id",
-        ))
+    if _add_computer_edge(
+        edges,
+        skipped,
+        hostname=hostname,
+        end_node=service_id,
+        kind=EDGE_HAS_SERVICE_WITH_CREDS,
+        computer_map=computer_map,
+        allow_orphans=allow_orphans,
+    ):
+        debug(f"Created HasServiceWithStoredCreds edge: {hostname} → {service_name}")
     else:
         debug(f"Computer {hostname} NOT in map — skipping HasServiceWithStoredCreds edge for {service_name}")
-        skipped["computers"] += 1
 
     # Edge: WindowsService → User (RunsAs)
     if start_name:
         fqdn_domain = extract_domain_from_fqdn(hostname)
-        principal_id = _create_principal_id(start_name, fqdn_domain, svc, bh_connector, local_netbios=netbios_name)
-
-        if principal_id:
-            user_info = user_map.get(principal_id)
-            if user_info:
-                _, user_sid, *_ = user_info
-                if user_sid:
-                    debug(f"Using id (objectid) for User: {principal_id} → {user_sid}")
-                    edges.append(Edge(
-                        start_node=service_id,
-                        end_node=user_sid,
-                        kind=EDGE_RUNS_AS,
-                        start_match_by="id",
-                        end_match_by="id",
-                    ))
-                    debug(f"Created RunsAs edge: {service_name} → {principal_id} (match_by=id)")
-                elif allow_orphans:
-                    edges.append(Edge(
-                        start_node=service_id,
-                        end_node=principal_id,
-                        kind=EDGE_RUNS_AS,
-                        start_match_by="id",
-                        end_match_by="name",
-                    ))
-                else:
-                    debug(f"User {principal_id} has no objectid — skipping RunsAs edge for {service_name}")
-                    skipped["users"] += 1
-            elif allow_orphans:
-                edges.append(Edge(
-                    start_node=service_id,
-                    end_node=principal_id,
-                    kind=EDGE_RUNS_AS,
-                    start_match_by="id",
-                    end_match_by="name",
-                ))
-            else:
-                debug(f"User {principal_id} NOT in map — skipping RunsAs edge for {service_name}")
-                skipped["users"] += 1
+        principal_id = _create_principal_id(
+            start_name, fqdn_domain, svc, bh_connector, local_netbios=netbios_name
+        )
+        if principal_id and not _add_runs_as_edge(
+            edges,
+            skipped,
+            start_node=service_id,
+            principal_id=principal_id,
+            user_map=user_map,
+            allow_orphans=allow_orphans,
+        ):
+            debug(f"User {principal_id} not resolved — skipping RunsAs edge for {service_name}")
 
     return edges, skipped

@@ -8,7 +8,18 @@ Tests cover:
 """
 
 
-from taskhound.engine.helpers import sort_tasks_by_priority
+from unittest.mock import MagicMock, patch
+
+from taskhound.engine.helpers import (
+    _compute_gmsa_hmac,
+    _map_lsa_creds_to_service_rows,
+    _match_gmsa_ntlm_hash,
+    perform_credential_validation,
+    prefetch_pwd_last_set,
+    sort_tasks_by_priority,
+)
+from taskhound.lsa.extractor import ServiceCredential
+from taskhound.models.service import ServiceRow
 
 # ============================================================================
 # Unit Tests: sort_tasks_by_priority
@@ -202,3 +213,151 @@ class TestSortTasksByPriority:
             if "[TASK]" in line:
                 assert i > tier0_pos
                 assert i > priv_pos
+
+
+# ============================================================================
+# Regression tests: RPC validation cleanup, LSA mapping, parsed prefetch
+# ============================================================================
+
+class TestPerformCredentialValidation:
+    """RPC validation reuses the SMB session and disconnects in finally."""
+
+    def _call(self, session, **kwargs):
+        return perform_credential_validation(
+            "HOST",
+            ["\\Task1"],
+            domain="CORP",
+            username="user",
+            password="pass",
+            hashes=None,
+            aes_key=None,
+            kerberos=False,
+            dc_ip=None,
+            smb=session,
+            timeout=42,
+            **kwargs,
+        )
+
+    @patch("taskhound.smb.task_rpc.TaskSchedulerRPC")
+    @patch("taskhound.engine.helpers.warn")
+    def test_disconnects_when_validation_raises(self, mock_warn, mock_rpc_cls):
+        session = MagicMock()
+        rpc = mock_rpc_cls.return_value
+        rpc.connect.return_value = True
+        rpc.validate_specific_tasks.side_effect = RuntimeError("RPC pipe broke")
+
+        result = self._call(session)
+
+        assert result == {}
+        mock_rpc_cls.assert_called_once()
+        assert mock_rpc_cls.call_args.kwargs["smb"] is session
+        assert mock_rpc_cls.call_args.kwargs["timeout"] == 42
+        rpc.validate_specific_tasks.assert_called_once_with(["\\Task1"])
+        rpc.disconnect.assert_called_once()
+
+    @patch("taskhound.smb.task_rpc.TaskSchedulerRPC")
+    def test_disconnects_on_success(self, mock_rpc_cls):
+        session = MagicMock()
+        rpc = mock_rpc_cls.return_value
+        rpc.connect.return_value = True
+        rpc.validate_specific_tasks.return_value = {}
+
+        result = self._call(session)
+
+        assert result == {}
+        rpc.disconnect.assert_called_once()
+
+
+class TestMapLsaCredsSharedAccount:
+    """One account credential maps to every service row sharing the account."""
+
+    def test_maps_account_to_all_shared_rows(self):
+        rows = [
+            ServiceRow(host="dc01", service_name="WebSvc1", start_name="CORP\\websvc"),
+            ServiceRow(host="dc01", service_name="WebSvc2", start_name="CORP\\websvc"),
+        ]
+        creds = [
+            ServiceCredential(service_name="", account="CORP\\websvc", password="Shared!", lsa_secret_name=""),
+        ]
+
+        _map_lsa_creds_to_service_rows(rows, creds, "dc01")
+
+        assert rows[0].decrypted_password == "Shared!"
+        assert rows[1].decrypted_password == "Shared!"
+
+    def test_exact_service_name_wins_over_account_fallback(self):
+        rows = [
+            ServiceRow(host="dc01", service_name="AppA", start_name="CORP\\websvc"),
+            ServiceRow(host="dc01", service_name="AppB", start_name="CORP\\websvc"),
+        ]
+        creds = [
+            ServiceCredential(service_name="", account="CORP\\websvc", password="Fallback!", lsa_secret_name=""),
+            ServiceCredential(service_name="AppB", account="CORP\\websvc", password="Exact!", lsa_secret_name=""),
+        ]
+
+        _map_lsa_creds_to_service_rows(rows, creds, "dc01")
+
+        assert rows[0].decrypted_password == "Fallback!"
+        assert rows[1].decrypted_password == "Exact!"
+
+
+class TestPrefetchPwdLastSetParsedItems:
+    """Prefetch reuses already-parsed metadata instead of re-parsing XML."""
+
+    @patch("taskhound.resolver.batch_get_user_attributes", return_value={})
+    @patch("taskhound.parsers.task_xml.parse_task_xml")
+    def test_triple_items_do_not_reparse(self, mock_parse, mock_batch):
+        items = [
+            ("TaskOne", b"<xml/>", {"runas": "CORP\\user", "logon_type": "Password"}),
+        ]
+
+        with patch("taskhound.engine.helpers.info"), patch("taskhound.engine.helpers.warn"):
+            prefetch_pwd_last_set(
+                "HOST",
+                items,
+                domain="CORP",
+                dc_ip=None,
+                username="user",
+                password="pass",
+                hashes=None,
+                kerberos=False,
+                aes_key=None,
+                ldap_domain=None,
+                ldap_user=None,
+                ldap_password=None,
+                ldap_hashes=None,
+                no_ldap=False,
+                hv=None,
+            )
+
+        mock_parse.assert_not_called()
+        mock_batch.assert_called_once()
+
+
+class TestMatchGmsaNtlmHash:
+    """Shared gMSA HMAC matcher used by task and service row mapping."""
+
+    def _creds(self, netbios: str, account: str, ntlm_hash: str):
+        from taskhound.lsa.extractor import GMSACredential
+
+        expected = _compute_gmsa_hmac(netbios, account)
+        assert expected is not None
+        return [GMSACredential(gmsa_id=expected, ntlm_hash=ntlm_hash)]
+
+    def test_matches_prefixed_account(self):
+        ntlm_hash = "deadbeef" * 4
+        creds = self._creds("LUDUS", "gMSA-Tifa$", ntlm_hash)
+
+        assert _match_gmsa_ntlm_hash("LUDUS\\gMSA-Tifa$", creds) == f"NTLM:{ntlm_hash}"
+
+    def test_matches_bare_account_with_default_netbios(self):
+        ntlm_hash = "deadbeef" * 4
+        creds = self._creds("LUDUS", "gMSA-Tifa$", ntlm_hash)
+
+        assert _match_gmsa_ntlm_hash("gMSA-Tifa$", creds, default_netbios="LUDUS") == f"NTLM:{ntlm_hash}"
+
+    def test_no_match_returns_none(self):
+        creds = self._creds("LUDUS", "gMSA-Other$", "deadbeef" * 4)
+
+        assert _match_gmsa_ntlm_hash("LUDUS\\gMSA-Tifa$", creds) is None
+        assert _match_gmsa_ntlm_hash("gMSA-Tifa$", creds) is None  # no default netbios

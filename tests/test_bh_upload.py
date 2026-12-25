@@ -3,6 +3,9 @@ Tests for BloodHound OpenGraph upload module.
 """
 
 
+from argparse import Namespace
+
+from taskhound.config_model import BloodHoundConfig
 from taskhound.output.bloodhound import (
     extract_host_from_connector,
     normalize_bloodhound_connector,
@@ -66,12 +69,6 @@ class TestExtractHostFromConnector:
 
         assert result == "bh.example.com"
 
-    def test_extracts_from_bolt_url(self):
-        """Should extract hostname from bolt URL"""
-        result = extract_host_from_connector("bolt://neo4j.domain.lab:7687")
-
-        assert result == "neo4j.domain.lab"
-
     def test_extracts_localhost(self):
         """Should extract localhost"""
         result = extract_host_from_connector("http://localhost:8080")
@@ -97,22 +94,6 @@ class TestExtractHostFromConnector:
         assert result == "bloodhound"
 
 
-class TestUploadIntegration:
-    """Tests for upload-related functions"""
-
-    def test_has_requests_flag(self):
-        """Should have HAS_REQUESTS flag defined"""
-        from taskhound.output.bloodhound import HAS_REQUESTS
-
-        # In test environment, requests should be installed
-        assert HAS_REQUESTS is True
-
-    def test_timeout_constant_defined(self):
-        """Should have TIMEOUT constant defined"""
-        from taskhound.output.bloodhound import TIMEOUT
-
-        assert isinstance(TIMEOUT, int)
-        assert TIMEOUT > 0
 
 
 class TestNormalizeConnectorEdgeCases:
@@ -126,12 +107,8 @@ class TestNormalizeConnectorEdgeCases:
         assert "::1" in result
 
     def test_handles_empty_string(self):
-        """Should handle empty string input"""
-        # Will try to parse empty string
-        result = normalize_bloodhound_connector("")
-
-        # Should return something with scheme and port
-        assert "://" in result
+        """Empty input yields an empty host with the default port."""
+        assert normalize_bloodhound_connector("") == "http://:8080"
 
     def test_handles_url_with_path(self):
         """Should handle URL with path component"""
@@ -161,3 +138,28 @@ class TestExtractHostEdgeCases:
         result = extract_host_from_connector("bloodhound")
 
         assert result == "bloodhound"
+
+
+class TestBloodHoundConfigTimeout:
+    """Tests for threading [bloodhound].timeout through BloodHoundConfig."""
+
+    def _args(self, **overrides):
+        values = {
+            "bh_opengraph": False,
+            "bh_no_upload": False,
+            "bh_connector": "http://localhost:8080",
+            "bh_user": None,
+            "bh_password": None,
+            "bh_api_key": None,
+            "bh_api_key_id": None,
+        }
+        values.update(overrides)
+        return Namespace(**values)
+
+    def test_timeout_populated_from_args(self):
+        config = BloodHoundConfig.from_args_and_config(self._args(bh_timeout=77))
+        assert config.bh_timeout == 77
+
+    def test_timeout_defaults_to_none_when_missing(self):
+        config = BloodHoundConfig.from_args_and_config(self._args())
+        assert config.bh_timeout is None

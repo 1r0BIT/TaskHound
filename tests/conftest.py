@@ -2,10 +2,17 @@
 Pytest configuration and shared fixtures for TaskHound tests.
 """
 
-import json
-from pathlib import Path
-
 import pytest
+
+
+@pytest.fixture(autouse=True)
+def isolate_user_environment(tmp_path_factory, monkeypatch):
+    """Run each test with an isolated HOME and cwd."""
+    home = tmp_path_factory.mktemp("home")
+    cwd = tmp_path_factory.mktemp("cwd")
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
+    monkeypatch.chdir(cwd)
 
 
 @pytest.fixture(autouse=True)
@@ -19,93 +26,10 @@ def cleanup_cache():
 
     # Clean up the global cache after each test
     from taskhound.utils.cache_manager import get_cache
+
     cache = get_cache()
     if cache:
         cache.close()
-
-
-@pytest.fixture
-def test_data_dir():
-    """Return path to test data directory."""
-    return Path(__file__).parent / "data"
-
-
-@pytest.fixture(scope="module")
-def live_config():
-    """
-    Load live test configuration from file.
-
-    Create a file: tests/live_test_config.json based on live_test_config.json.example
-    (the example is tracked; the filled config is gitignored).
-    """
-    config_file = Path(__file__).parent / "live_test_config.json"
-
-    if not config_file.exists():
-        pytest.skip(
-            f"Live test config not found: {config_file}\n"
-            f"Copy live_test_config.json.example to live_test_config.json and edit with your lab details"
-        )
-
-    with open(config_file) as f:
-        config = json.load(f)
-
-    # Validate required fields
-    required = ["domain", "username", "password", "targets", "dc_ip"]
-    for field in required:
-        if field not in config:
-            pytest.skip(f"Required field '{field}' missing in live_test_config.json")
-
-    return config
-
-
-@pytest.fixture
-def target_dc(live_config):
-    """Get DC target from config."""
-    return live_config["targets"]["dc"]
-
-
-@pytest.fixture
-def target_client(live_config):
-    """Get test client target from config (legacy alias for win11)."""
-    targets = live_config["targets"]
-    return targets.get("testclient") or targets["win11"]
-
-
-@pytest.fixture
-def target_win11(live_config):
-    """Get Windows 11 workstation target from config."""
-    return live_config["targets"]["win11"]
-
-
-@pytest.fixture
-def target_srv25(live_config):
-    """Get Windows Server 2025 target from config."""
-    return live_config["targets"]["srv25"]
-
-
-@pytest.fixture
-def target_srv16(live_config):
-    """Get Windows Server 2016 target from config."""
-    return live_config["targets"]["srv16"]
-
-
-@pytest.fixture
-def target_clients(live_config):
-    """Get all non-DC Windows targets from config."""
-    targets = live_config["targets"]
-    return [targets[key] for key in ("win11", "srv25", "srv16") if key in targets]
-
-
-@pytest.fixture
-def dpapi_key_dc(live_config):
-    """Get DPAPI key for DC."""
-    return live_config["dpapi_keys"]["dc"]
-
-
-@pytest.fixture
-def dpapi_key_client(live_config):
-    """Get DPAPI key for test client."""
-    return live_config["dpapi_keys"]["testclient"]
 
 
 @pytest.fixture

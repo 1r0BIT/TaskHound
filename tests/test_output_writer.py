@@ -9,18 +9,31 @@ Tests cover:
 """
 
 import csv
+import io
 import json
 from unittest.mock import MagicMock, patch
 
 import pytest
+from rich.console import Console
 
+from taskhound.models.service import ServiceRow
+from taskhound.models.task import TaskRow
 from taskhound.output.writer import (
     _format_task_table,
+    _format_trigger_display,
     _rows_to_dicts,
     write_csv,
     write_json,
     write_rich_plain,
+    write_service_csv,
 )
+
+
+def _render_table(table) -> str:
+    """Render a Rich Table to plain text for content assertions."""
+    buffer = io.StringIO()
+    Console(file=buffer, width=200, force_terminal=False, color_system=None).print(table)
+    return buffer.getvalue()
 
 # ============================================================================
 # Test Fixtures
@@ -455,8 +468,9 @@ class TestFormatTaskTable:
             "path": "\\Task1",
             "runas": "DOMAIN\\user"
         })
-        # Table should have rows
-        assert table.row_count > 0
+        rendered = _render_table(table)
+        assert "RunAs" in rendered
+        assert "DOMAIN\\user" in rendered
 
     def test_resolved_runas_display(self):
         """Should format resolved SID with original SID"""
@@ -466,7 +480,9 @@ class TestFormatTaskTable:
             "runas": "S-1-5-21-123-456-789-1001",
             "resolved_runas": "DOMAIN\\user"
         })
-        assert table.row_count > 0
+        rendered = _render_table(table)
+        assert "DOMAIN\\user" in rendered
+        assert "S-1-5-21-123-456-789-1001" in rendered
 
     def test_trigger_info_calendar(self):
         """Should include trigger information for calendar triggers"""
@@ -478,7 +494,12 @@ class TestFormatTaskTable:
             "interval": "PT30M",
             "days_interval": "1"
         })
-        assert table.row_count > 0
+        rendered = _render_table(table)
+        assert "Trigger" in rendered
+        assert "Calendar" in rendered
+        assert "2024-01-01 08:00" in rendered
+        assert "30min" in rendered
+        assert "daily" in rendered
 
     def test_cred_validation_with_last_run(self):
         """Should include last run time in credential validation output"""
@@ -490,12 +511,16 @@ class TestFormatTaskTable:
             "cred_last_run": "2024-01-15T10:30:00",
             "cred_return_code": "0x0"
         })
-        assert table.row_count > 0
+        rendered = _render_table(table)
+        assert "Cred Validation" in rendered
+        assert "VALID" in rendered
+        assert "Last Run" in rendered
+        assert "2024-01-15T10:30:00" in rendered
+        assert "Return Code" in rendered
+        assert "0x0" in rendered
 
     def test_trigger_display_formatting(self):
         """Should format trigger display with details"""
-        from taskhound.output.writer import _format_trigger_display
-
         # Calendar with interval
         result = _format_trigger_display({
             "trigger_type": "Calendar",
@@ -513,3 +538,156 @@ class TestFormatTaskTable:
         })
         assert "Time" in result
         assert "2024-01-01" in result
+
+
+class TestSkippedRowsPlain:
+    """SKIPPED rows are omitted from plain/summary output but kept in raw exports."""
+
+    @patch("taskhound.output.writer.good")
+    def test_skipped_rows_excluded_from_plain_output(self, mock_good, temp_output_dir):
+        skipped = TaskRow.skipped("DUP.example.com", "Duplicate of DC01", target_ip="10.0.0.2")
+        normal = {"host": "DC01.example.com", "path": "\\Task1", "type": "TASK"}
+
+        write_rich_plain(str(temp_output_dir), [skipped, normal])
+
+        assert not (temp_output_dir / "DUP.example.com").exists()
+        summary = (temp_output_dir / "summary.txt").read_text()
+        assert "DUP.example.com" not in summary
+        assert "Duplicate of DC01" not in summary
+        assert "Hosts Scanned  : 1" in summary
+        tasks = (temp_output_dir / "DC01.example.com" / "tasks.txt").read_text()
+        assert "Task1" in tasks
+
+    @patch("taskhound.output.writer.good")
+    def test_skipped_row_not_counted_on_same_host(self, mock_good, temp_output_dir):
+        skipped = TaskRow.skipped("DC01.example.com", "Duplicate of DC02")
+        normal = {"host": "DC01.example.com", "path": "\\Task1", "type": "TASK"}
+
+        write_rich_plain(str(temp_output_dir), [skipped, normal])
+
+        summary = (temp_output_dir / "summary.txt").read_text()
+        assert "Regular Tasks  : 1" in summary
+        tasks = (temp_output_dir / "DC01.example.com" / "tasks.txt").read_text()
+        assert "Duplicate of DC02" not in tasks
+        assert tasks.count("Task1") >= 1
+
+    @patch("taskhound.output.writer.good")
+    def test_skipped_service_rows_excluded_from_plain_output(self, mock_good, temp_output_dir):
+        skipped = ServiceRow.skipped("DUP.example.com", "Duplicate of DC01")
+        normal = ServiceRow(host="DC01.example.com", service_name="MSSQLSERVER", type="TIER-0", start_name="CORP\\sqladmin")
+
+        write_rich_plain(str(temp_output_dir), [], service_rows=[skipped, normal])
+
+        assert not (temp_output_dir / "DUP.example.com").exists()
+        summary = (temp_output_dir / "summary.txt").read_text()
+        assert "DUP.example.com" not in summary
+        assert "Services Found : 1" in summary
+        assert "Services Found : 2" not in summary
+        services = (temp_output_dir / "DC01.example.com" / "services.txt").read_text()
+        assert "MSSQLSERVER" in services
+
+    @patch("taskhound.output.writer.good")
+    def test_raw_exports_retain_skipped_rows(self, mock_good, temp_output_dir):
+        skipped = TaskRow.skipped("DUP.example.com", "Duplicate of DC01")
+        normal = {"host": "DC01.example.com", "path": "\\Task1", "type": "TASK"}
+
+        json_path = temp_output_dir / "results.json"
+        csv_path = temp_output_dir / "results.csv"
+        svc_json_path = temp_output_dir / "services.json"
+        svc_csv_path = temp_output_dir / "services.csv"
+        skipped_svc = ServiceRow.skipped("DUP.example.com", "Duplicate of DC01")
+
+        write_json(str(json_path), [skipped, normal])
+        write_csv(str(csv_path), [skipped, normal])
+        write_json(str(svc_json_path), [skipped_svc])
+        write_service_csv(str(svc_csv_path), [skipped_svc])
+
+        with open(json_path) as f:
+            data = json.load(f)
+        assert [row["type"] for row in data] == ["SKIPPED", "TASK"]
+
+        with open(csv_path) as f:
+            rows = list(csv.DictReader(f))
+        assert [row["type"] for row in rows] == ["SKIPPED", "TASK"]
+
+        with open(svc_json_path) as f:
+            svc_data = json.load(f)
+        assert svc_data[0]["type"] == "SKIPPED"
+
+        with open(svc_csv_path) as f:
+            svc_rows = list(csv.DictReader(f))
+        assert svc_rows[0]["type"] == "SKIPPED"
+        assert "resolved_runas" not in svc_rows[0]
+
+
+class TestWriteRichPlainServices:
+    """Plain output renders service findings and counts."""
+
+    @patch("taskhound.output.writer.good")
+    def test_services_only_plain_output(self, mock_good, temp_output_dir):
+        rows = [
+            ServiceRow(
+                host="dc01.corp.local",
+                service_name="MSSQLSERVER",
+                display_name="SQL Server",
+                start_name="CORP\\sqladmin",
+                binary_path="C:\\SQL\\sqlservr.exe",
+                start_type="Auto",
+                service_type="Win32OwnProcess",
+                state="Running",
+                type="TIER-0",
+                reason="Domain Admins",
+            ),
+            ServiceRow(
+                host="dc01.corp.local",
+                service_name="AppPool",
+                display_name="App Pool",
+                start_name="CORP\\webapp$",
+                binary_path="C:\\app\\svc.exe",
+                type="SERVICE",
+                is_gmsa=True,
+                decrypted_password="SvcSecret123!",
+            ),
+        ]
+
+        write_rich_plain(str(temp_output_dir), [], service_rows=rows)
+
+        assert not (temp_output_dir / "dc01.corp.local" / "tasks.txt").exists()
+        services = (temp_output_dir / "dc01.corp.local" / "services.txt").read_text()
+        assert "MSSQLSERVER" in services
+        assert "TIER-0 SERVICE" in services
+        assert "CORP\\sqladmin" in services
+        assert "AppPool" in services
+        assert "SERVICE" in services
+        assert "gMSA" in services
+        assert "SvcSecret123!" in services
+
+        summary = (temp_output_dir / "summary.txt").read_text()
+        assert "Hosts Scanned  : 1" in summary
+        assert "Services Found : 2" in summary
+        assert "Services" in summary
+        assert "dc01.corp.local" in summary
+        assert "SvcSecret123!" in summary
+        mock_good.assert_called_once()
+        assert "1 hosts" in mock_good.call_args[0][0]
+
+    @patch("taskhound.output.writer.good")
+    def test_plain_output_renders_tasks_and_services_for_same_host(self, mock_good, temp_output_dir):
+        tasks = [{"host": "dc01.corp.local", "path": "\\Task1", "type": "TASK"}]
+        services = [
+            ServiceRow(
+                host="dc01.corp.local",
+                service_name="MSSQLSERVER",
+                start_name="CORP\\sqladmin",
+                type="PRIV",
+            )
+        ]
+
+        write_rich_plain(str(temp_output_dir), tasks, service_rows=services)
+
+        host_dir = temp_output_dir / "dc01.corp.local"
+        assert (host_dir / "tasks.txt").exists()
+        assert (host_dir / "services.txt").exists()
+        summary = (temp_output_dir / "summary.txt").read_text()
+        assert "Regular Tasks  : 1" in summary
+        assert "Services Found : 1" in summary

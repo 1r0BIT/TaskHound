@@ -16,11 +16,12 @@ Workflow:
 4. Decrypt credentials with decrypted masterkeys
 """
 
-import contextlib
-import logging
 import ntpath
 from binascii import unhexlify
 
+from Cryptodome.Cipher import AES, DES3
+from Cryptodome.Hash import HMAC, SHA1, SHA512
+from Cryptodome.Util.Padding import unpad
 from impacket.dpapi import (
     CREDENTIAL_BLOB,
     DPAPI_BLOB,
@@ -32,6 +33,20 @@ from impacket.smbconnection import SMBConnection as ImpacketSMBConnection
 from impacket.uuid import bin_to_string
 
 from ..utils.helpers import is_guid
+from ..utils.logging import debug, error, good, info, warn
+
+# CryptAlgo -> (key bytes, cipher, mode, block size)
+_DPAPI_ALGORITHMS = {
+    0x6603: (24, DES3, DES3.MODE_CBC, 8),  # CALG_3DES (168-bit key, 24 bytes with parity)
+    0x6611: (16, AES, AES.MODE_CBC, 16),  # CALG_AES_128
+    0x660E: (16, AES, AES.MODE_CBC, 16),  # CALG_AES_128 (alt)
+    0x660F: (24, AES, AES.MODE_CBC, 16),  # CALG_AES_192
+    0x6610: (32, AES, AES.MODE_CBC, 16),  # CALG_AES_256
+}
+_DPAPI_HASH_ALGORITHMS = {
+    0x8004: SHA1,  # CALG_SHA1
+    0x800E: SHA512,  # CALG_SHA_512
+}
 
 
 class MasterkeyInfo:
@@ -64,7 +79,7 @@ class MasterkeyInfo:
 
             return False
         except Exception as e:
-            logging.debug(f"Failed to decrypt masterkey {self.guid}: {e}")
+            debug(f"Failed to decrypt masterkey {self.guid}: {e}")
             return False
 
     @property
@@ -117,61 +132,77 @@ def _is_credential_guard_protected(data: bytes) -> bool:
     )
 
 
-def _decrypt_dpapi_blob(blob_bytes: bytes, masterkey: MasterkeyInfo) -> bytes | None:
+def _decrypt_parsed_dpapi_blob(blob: DPAPI_BLOB, masterkey: MasterkeyInfo) -> bytes | None:
     """
-    Low-level DPAPI blob decryption using a decrypted masterkey.
+    Decrypt an already-parsed DPAPI blob using a decrypted masterkey.
 
     Shared by the online decryptor (DPAPIDecryptor.decrypt_credential_blob) and the
     offline looter path (looter._decrypt_credential_blob_offline). Returns the
-    decrypted cleartext, or None on failure.
+    decrypted cleartext, or None on failure (bad padding or HMAC/signature mismatch).
     """
-    from Cryptodome.Cipher import AES, DES3
-    from Cryptodome.Hash import HMAC, SHA1, SHA512
-    from Cryptodome.Util.Padding import unpad
-
     try:
-        blob = DPAPI_BLOB(blob_bytes)
-
-        # CryptAlgo -> (key bits, cipher, mode, block size)
-        ALGORITHMS_DATA = {
-            0x6603: (168, DES3, DES3.MODE_CBC, 8),  # CALG_3DES
-            0x6611: (128, AES, AES.MODE_CBC, 16),  # CALG_AES_128
-            0x660E: (128, AES, AES.MODE_CBC, 16),  # CALG_AES_128 (alt)
-            0x660F: (192, AES, AES.MODE_CBC, 16),  # CALG_AES_192
-            0x6610: (256, AES, AES.MODE_CBC, 16),  # CALG_AES_256
-        }
-        HASH_ALGOS = {
-            0x8004: SHA1,  # CALG_SHA1
-            0x800E: SHA512,  # CALG_SHA_512
-        }
-
-        hash_algo = HASH_ALGOS.get(blob["HashAlgo"], SHA1)
-
-        # Derive the session key from the masterkey SHA1 and the blob salt
-        if masterkey.sha1 is None:
+        hash_algo = _DPAPI_HASH_ALGORITHMS.get(blob["HashAlgo"])
+        if hash_algo is None:
+            error(f"Unsupported DPAPI hash algorithm: {blob['HashAlgo']:#x}")
             return None
-        key_hash = unhexlify(masterkey.sha1)
+
+        # Derive the session key from the masterkey and the blob salt
+        if masterkey.key is not None:
+            key_hash = SHA1.new(masterkey.key).digest()
+        elif masterkey.sha1 is not None:
+            key_hash = unhexlify(masterkey.sha1)
+        else:
+            return None
+
         session_key = HMAC.new(key_hash, blob["Salt"], hash_algo).digest()
         derived_key = blob.deriveKey(session_key)
 
-        crypto_info = ALGORITHMS_DATA.get(blob["CryptAlgo"])
+        crypto_info = _DPAPI_ALGORITHMS.get(blob["CryptAlgo"])
         if not crypto_info:
-            logging.error(f"Unsupported crypto algorithm: {blob['CryptAlgo']:#x}")
+            error(f"Unsupported crypto algorithm: {blob['CryptAlgo']:#x}")
             return None
 
-        key_len, cipher_algo, mode, block_size = crypto_info
-        cipher = cipher_algo.new(derived_key[: key_len // 8], mode=mode, iv=b"\x00" * block_size)
-        cleartext = cipher.decrypt(blob["Data"])
+        key_bytes, cipher_algo, mode, block_size = crypto_info
+        cipher = cipher_algo.new(derived_key[:key_bytes], mode=mode, iv=b"\x00" * block_size)
+        # Let unpad raise on corrupt/wrong-key blocks so the outer handler returns None
+        # instead of emitting garbage.
+        cleartext = unpad(cipher.decrypt(blob["Data"]), block_size)
 
-        # Remove padding
-        with contextlib.suppress(ValueError):
-            cleartext = unpad(cleartext, block_size)
+        # Verify the DPAPI HMAC/signature (same computation as impacket's
+        # DPAPI_BLOB.decrypt) so corrupt or wrongly keyed blobs are rejected.
+        to_sign = blob.rawData[20 : len(blob) - len(blob["Sign"]) - 4]
 
-        return cleartext
+        key_hash2 = key_hash + b"\x00" * hash_algo.block_size
+        ipad = bytearray([b ^ 0x36 for b in bytearray(key_hash2)][:hash_algo.block_size])
+        opad = bytearray([b ^ 0x5C for b in bytearray(key_hash2)][:hash_algo.block_size])
+        hmac_ctx = hash_algo.new(ipad)
+        hmac_ctx.update(blob["HMac"])
+        hmac1 = hash_algo.new(opad)
+        hmac1.update(hmac_ctx.digest())
+        hmac1.update(to_sign)
+
+        hmac3 = HMAC.new(key_hash, blob["HMac"], hash_algo)
+        hmac3.update(to_sign)
+
+        if hmac1.digest() == blob["Sign"] or hmac3.digest() == blob["Sign"]:
+            return cleartext
+
+        debug("DPAPI blob signature verification failed")
+        return None
 
     except Exception as e:
-        logging.debug(f"Blob decryption failed: {e}")
+        debug(f"Blob decryption failed: {e}")
         return None
+
+
+def _decrypt_dpapi_blob(blob_bytes: bytes, masterkey: MasterkeyInfo) -> bytes | None:
+    """Parse a raw DPAPI blob and decrypt it with a decrypted masterkey."""
+    try:
+        blob = DPAPI_BLOB(blob_bytes)
+    except Exception as e:
+        debug(f"Blob decryption failed: {e}")
+        return None
+    return _decrypt_parsed_dpapi_blob(blob, masterkey)
 
 
 def _parse_credential_blob(
@@ -247,7 +278,7 @@ class DPAPIDecryptor:
         self.dpapi_userkey = unhexlify(dpapi_userkey)
 
         self.masterkeys: dict[str, MasterkeyInfo] = {}
-        logging.info(f"Initialized DPAPI decryptor with userkey: {dpapi_userkey[:16]}...")
+        info("Initialized DPAPI decryptor with SYSTEM userkey")
 
     def triage_system_masterkeys(self) -> list[MasterkeyInfo]:
         """
@@ -256,7 +287,7 @@ class DPAPIDecryptor:
         Returns:
             List of decrypted MasterkeyInfo objects
         """
-        logging.info("Triaging SYSTEM masterkeys...")
+        info("Triaging SYSTEM masterkeys...")
         decrypted_keys = []
 
         try:
@@ -275,7 +306,7 @@ class DPAPIDecryptor:
                     guid = filename.lower()
                     filepath = ntpath.join(self.SYSTEM_MASTERKEY_PATH, filename)
 
-                    logging.debug(f"Found SYSTEM masterkey: {guid}")
+                    debug(f"Found SYSTEM masterkey: {guid}")
 
                     # Download masterkey file
                     try:
@@ -288,17 +319,17 @@ class DPAPIDecryptor:
                             if mk_info.decrypt(self.dpapi_userkey):
                                 self.masterkeys[guid] = mk_info
                                 decrypted_keys.append(mk_info)
-                                logging.info(f"Decrypted masterkey: {mk_info}")
+                                good(f"Decrypted masterkey: {mk_info.guid}")
                             else:
-                                logging.debug(f"Failed to decrypt masterkey {guid}")
+                                debug(f"Failed to decrypt masterkey {guid}")
 
                     except Exception as e:
-                        logging.debug(f"Error processing masterkey {guid}: {e}")
+                        debug(f"Error processing masterkey {guid}: {e}")
 
         except Exception as e:
-            logging.error(f"Failed to triage SYSTEM masterkeys: {e}")
+            error(f"Failed to triage SYSTEM masterkeys: {e}")
 
-        logging.info(f"Decrypted {len(decrypted_keys)} SYSTEM masterkeys")
+        good(f"Decrypted {len(decrypted_keys)} SYSTEM masterkeys")
         return decrypted_keys
 
     def _read_file(self, share: str, path: str) -> bytes | None:
@@ -310,7 +341,7 @@ class DPAPIDecryptor:
             self.smb_conn.getFile(share, path, buffer.write)
             return buffer.getvalue()
         except Exception as e:
-            logging.debug(f"Failed to read file {share}\\{path}: {e}")
+            debug(f"Failed to read file {share}\\{path}: {e}")
             return None
 
     def decrypt_credential_blob(
@@ -334,40 +365,41 @@ class DPAPIDecryptor:
             try:
                 cred_file = CredentialFile(blob_bytes)
                 dpapi_blob_bytes = cred_file["Data"]
-                logging.debug("Parsed as CredentialFile format")
+                debug("Parsed as CredentialFile format")
             except Exception as e:
                 # If CredentialFile parsing fails, treat as raw DPAPI blob
                 dpapi_blob_bytes = blob_bytes
-                logging.debug(f"Not a CredentialFile, treating as raw DPAPI blob: {e}")
+                debug(f"Not a CredentialFile, treating as raw DPAPI blob: {e}")
 
             # Parse DPAPI blob to get masterkey GUID
             dpapi_blob = DPAPI_BLOB(dpapi_blob_bytes)
             masterkey_guid = bin_to_string(dpapi_blob["GuidMasterKey"]).lower()
 
-            logging.debug(f"Credential blob requires masterkey: {masterkey_guid}")
+            debug(f"Credential blob requires masterkey: {masterkey_guid}")
 
             # Find corresponding masterkey
             mk_info = self.masterkeys.get(masterkey_guid)
             if not mk_info:
-                logging.warning(f"Masterkey {masterkey_guid} not found for blob {blob_path}")
+                warn(f"Masterkey {masterkey_guid} not found for blob {blob_path}")
                 return ScheduledTaskCredential(task_name=task_name, blob_path=blob_path, target=target)
 
             # Decrypt blob with masterkey, then parse the credential fields
-            decrypted = _decrypt_dpapi_blob(dpapi_blob_bytes, mk_info)
+            decrypted = _decrypt_parsed_dpapi_blob(dpapi_blob, mk_info)
             if not decrypted:
-                logging.warning(f"Failed to decrypt blob {blob_path}")
+                warn(f"Failed to decrypt blob {blob_path}")
                 return ScheduledTaskCredential(task_name=task_name, blob_path=blob_path, target=target)
 
             cred = _parse_credential_blob(decrypted, blob_path, task_name, target)
             if cred.credential_guard:
-                logging.info(
+                warn(
                     "Credential is Credential Guard-protected; password cannot be decrypted offline "
                     f"(user={cred.username}, task={cred.task_name or blob_path})"
                 )
             else:
-                logging.info(f"Successfully decrypted credential for task: {cred.task_name}")
+                good(f"Successfully decrypted credential for task: {cred.task_name}")
             return cred
 
         except Exception as e:
-            logging.error(f"Error decrypting credential blob: {e}", exc_info=True)
+            error(f"Error decrypting credential blob: {e}")
+            debug("Error decrypting credential blob", exc_info=False)
             return ScheduledTaskCredential(task_name=task_name, blob_path=blob_path, target=target)

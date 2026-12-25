@@ -132,6 +132,21 @@ class TestRemoteRegistryOps:
         ops.finish()
         assert scmr.hRChangeServiceConfigW.call_count == 2
 
+    def test_stop_failure_still_restores_disabled_start_type(self, registry_mocks):
+        """If stopping the service raises, SERVICE_DISABLED must still be restored."""
+        scmr = registry_mocks["scmr"]
+        scmr.hRQueryServiceStatus.return_value = {"lpServiceStatus": {"dwCurrentState": 1}}
+        scmr.hRQueryServiceConfigW.return_value = {"lpServiceConfig": {"dwStartType": 0x4}}
+        scmr.hRControlService.side_effect = Exception("service already stopped")
+
+        ops = RemoteRegistryOps(MagicMock(), "SRV25")
+        ops.enable_registry()
+        ops.finish()
+
+        # Enable (DEMAND_START) + restore (DISABLED)
+        assert scmr.hRChangeServiceConfigW.call_count == 2
+        assert scmr.hRChangeServiceConfigW.call_args.kwargs["dwStartType"] == 0x4
+
     def test_does_not_stop_already_running_service(self, registry_mocks):
         scmr = registry_mocks["scmr"]
         ops = RemoteRegistryOps(MagicMock(), "SRV25")
@@ -165,6 +180,24 @@ class TestCheckCredentialGuardWithRemoteOps:
     def test_returns_false_when_disabled(self):
         class FakeOps:
             def retrieveSubKey(self, key, value):
+                return (4, 0)
+
+        assert check_credential_guard_with_remote_ops(FakeOps()) is False
+
+    def test_returns_none_when_all_probes_fail(self):
+        """Every registry probe failing (access denied/broken pipe) is unknown, not False."""
+        class FakeOps:
+            def retrieveSubKey(self, key, value):
+                raise DCERPCException()
+
+        assert check_credential_guard_with_remote_ops(FakeOps()) is None
+
+    def test_returns_false_when_lsa_zero_and_scenario_key_missing(self):
+        """An affirmative zero value with a missing scenario key is False (not unknown)."""
+        class FakeOps:
+            def retrieveSubKey(self, key, value):
+                if key.endswith("CredentialGuard"):
+                    raise DCERPCException()
                 return (4, 0)
 
         assert check_credential_guard_with_remote_ops(FakeOps()) is False

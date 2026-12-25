@@ -2,10 +2,15 @@
 
 from unittest.mock import MagicMock, patch
 
+import pytest
+from Cryptodome.Cipher import AES, DES3
+
+from taskhound.dpapi import decryptor as decryptor_module
 from taskhound.dpapi.decryptor import (
     DPAPIDecryptor,
     MasterkeyInfo,
     ScheduledTaskCredential,
+    _decrypt_dpapi_blob,
     _is_credential_guard_protected,
     _parse_credential_blob,
 )
@@ -82,7 +87,7 @@ class TestDPAPIDecryptorInit:
     def test_init_with_hex_prefix(self):
         """Initializes correctly with 0x prefixed dpapi_userkey."""
         mock_conn = MagicMock()
-        with patch("taskhound.dpapi.decryptor.logging"):
+        with patch("taskhound.dpapi.decryptor.debug"), patch("taskhound.dpapi.decryptor.info"), patch("taskhound.dpapi.decryptor.good"), patch("taskhound.dpapi.decryptor.error"):
             decryptor = DPAPIDecryptor(mock_conn, "0x" + "a1" * 20)
         assert decryptor.smb_conn == mock_conn
         assert len(decryptor.dpapi_userkey) == 20  # 40 hex chars = 20 bytes
@@ -90,16 +95,32 @@ class TestDPAPIDecryptorInit:
     def test_init_without_hex_prefix(self):
         """Initializes correctly without 0x prefix."""
         mock_conn = MagicMock()
-        with patch("taskhound.dpapi.decryptor.logging"):
+        with patch("taskhound.dpapi.decryptor.debug"), patch("taskhound.dpapi.decryptor.info"), patch("taskhound.dpapi.decryptor.good"), patch("taskhound.dpapi.decryptor.error"):
             decryptor = DPAPIDecryptor(mock_conn, "a1" * 20)
         assert len(decryptor.dpapi_userkey) == 20
 
     def test_init_empty_masterkeys(self):
         """Masterkeys dict is empty after initialization."""
         mock_conn = MagicMock()
-        with patch("taskhound.dpapi.decryptor.logging"):
+        with patch("taskhound.dpapi.decryptor.debug"), patch("taskhound.dpapi.decryptor.info"), patch("taskhound.dpapi.decryptor.good"), patch("taskhound.dpapi.decryptor.error"):
             decryptor = DPAPIDecryptor(mock_conn, "a1" * 20)
         assert decryptor.masterkeys == {}
+
+    def test_init_does_not_log_userkey_prefix(self):
+        """SYSTEM dpapi_userkey material must not appear in logger output."""
+        key_hex = "de" * 20
+        with patch("taskhound.dpapi.decryptor.info") as mock_info, \
+             patch("taskhound.dpapi.decryptor.debug") as mock_debug:
+            decryptor = DPAPIDecryptor(MagicMock(), "0x" + key_hex)
+        assert len(decryptor.dpapi_userkey) == 20
+        logged = " ".join(
+            str(arg)
+            for mock in (mock_info, mock_debug)
+            for call in mock.call_args_list
+            for arg in call.args
+        )
+        assert "dededede" not in logged
+        assert key_hex not in logged
 
 
 class TestDPAPIDecryptorPathConstants:
@@ -170,7 +191,7 @@ class TestReadFile:
             callback(b"file_contents")
         mock_conn.getFile = mock_get_file
 
-        with patch("taskhound.dpapi.decryptor.logging"):
+        with patch("taskhound.dpapi.decryptor.debug"), patch("taskhound.dpapi.decryptor.info"), patch("taskhound.dpapi.decryptor.good"), patch("taskhound.dpapi.decryptor.error"):
             decryptor = DPAPIDecryptor(mock_conn, "0x" + "aa" * 20)
         result = decryptor._read_file("C$", "path\\to\\file")
         assert result == b"file_contents"
@@ -180,7 +201,7 @@ class TestReadFile:
         mock_conn = MagicMock()
         mock_conn.getFile.side_effect = Exception("Access denied")
 
-        with patch("taskhound.dpapi.decryptor.logging"):
+        with patch("taskhound.dpapi.decryptor.debug"), patch("taskhound.dpapi.decryptor.info"), patch("taskhound.dpapi.decryptor.good"), patch("taskhound.dpapi.decryptor.error"):
             decryptor = DPAPIDecryptor(mock_conn, "0x" + "aa" * 20)
         result = decryptor._read_file("C$", "path\\to\\file")
         assert result is None
@@ -194,7 +215,7 @@ class TestTriageSystemMasterkeys:
         mock_conn = MagicMock()
         mock_conn.listPath.return_value = []
 
-        with patch("taskhound.dpapi.decryptor.logging"):
+        with patch("taskhound.dpapi.decryptor.debug"), patch("taskhound.dpapi.decryptor.info"), patch("taskhound.dpapi.decryptor.good"), patch("taskhound.dpapi.decryptor.error"):
             decryptor = DPAPIDecryptor(mock_conn, "0x" + "aa" * 20)
         result = decryptor.triage_system_masterkeys()
         assert result == []
@@ -208,7 +229,7 @@ class TestTriageSystemMasterkeys:
         dotdot.get_longname.return_value = ".."
         mock_conn.listPath.return_value = [dot, dotdot]
 
-        with patch("taskhound.dpapi.decryptor.logging"):
+        with patch("taskhound.dpapi.decryptor.debug"), patch("taskhound.dpapi.decryptor.info"), patch("taskhound.dpapi.decryptor.good"), patch("taskhound.dpapi.decryptor.error"):
             decryptor = DPAPIDecryptor(mock_conn, "0x" + "aa" * 20)
         result = decryptor.triage_system_masterkeys()
         assert result == []
@@ -220,7 +241,7 @@ class TestTriageSystemMasterkeys:
         non_guid.get_longname.return_value = "Preferred"
         mock_conn.listPath.return_value = [non_guid]
 
-        with patch("taskhound.dpapi.decryptor.logging"):
+        with patch("taskhound.dpapi.decryptor.debug"), patch("taskhound.dpapi.decryptor.info"), patch("taskhound.dpapi.decryptor.good"), patch("taskhound.dpapi.decryptor.error"):
             decryptor = DPAPIDecryptor(mock_conn, "0x" + "aa" * 20)
         result = decryptor.triage_system_masterkeys()
         assert result == []
@@ -230,7 +251,7 @@ class TestTriageSystemMasterkeys:
         mock_conn = MagicMock()
         mock_conn.listPath.side_effect = Exception("Network error")
 
-        with patch("taskhound.dpapi.decryptor.logging"):
+        with patch("taskhound.dpapi.decryptor.debug"), patch("taskhound.dpapi.decryptor.info"), patch("taskhound.dpapi.decryptor.good"), patch("taskhound.dpapi.decryptor.error"):
             decryptor = DPAPIDecryptor(mock_conn, "0x" + "aa" * 20)
         result = decryptor.triage_system_masterkeys()
         assert result == []
@@ -242,7 +263,7 @@ class TestDecryptCredentialBlob:
     def test_returns_credential_on_exception(self):
         """Returns partial credential object on exception."""
         mock_conn = MagicMock()
-        with patch("taskhound.dpapi.decryptor.logging"):
+        with patch("taskhound.dpapi.decryptor.debug"), patch("taskhound.dpapi.decryptor.info"), patch("taskhound.dpapi.decryptor.good"), patch("taskhound.dpapi.decryptor.error"):
             decryptor = DPAPIDecryptor(mock_conn, "0x" + "aa" * 20)
 
         with patch("taskhound.dpapi.decryptor.CredentialFile") as mock_cf:
@@ -259,7 +280,7 @@ class TestDecryptCredentialBlob:
     def test_returns_credential_when_masterkey_not_found(self):
         """Returns partial credential when masterkey not found."""
         mock_conn = MagicMock()
-        with patch("taskhound.dpapi.decryptor.logging"):
+        with patch("taskhound.dpapi.decryptor.debug"), patch("taskhound.dpapi.decryptor.info"), patch("taskhound.dpapi.decryptor.good"), patch("taskhound.dpapi.decryptor.error"):
             decryptor = DPAPIDecryptor(mock_conn, "0x" + "aa" * 20)
 
         with patch("taskhound.dpapi.decryptor.CredentialFile") as mock_cf, \
@@ -377,3 +398,115 @@ class TestParseCredentialBlob:
         )
         cred = _parse_credential_blob(raw, blob_path="x", task_name="ExplicitTask")
         assert cred.task_name == "ExplicitTask"
+
+
+class TestDecryptDpapiBlobKeyLengths:
+    """Cipher keys are sliced by byte length, including 24-byte 3DES keys."""
+
+    @staticmethod
+    def _fake_blob(crypt_algo: int) -> dict:
+        class _Blob(dict):
+            def deriveKey(self, session_key):
+                return b"\x11" * 32
+
+        return _Blob(HashAlgo=0x8004, Salt=b"salt", CryptAlgo=crypt_algo, Data=b"\x00" * 8)
+
+    @pytest.mark.parametrize(
+        ("crypt_algo", "cipher_module", "expected_key_bytes"),
+        [
+            (0x6603, DES3, 24),
+            (0x660F, AES, 24),
+            (0x6610, AES, 32),
+            (0x6611, AES, 16),
+            (0x660E, AES, 16),
+        ],
+    )
+    def test_cipher_receives_full_key_bytes(self, monkeypatch, crypt_algo, cipher_module, expected_key_bytes):
+        captured = {}
+        fake_cipher = MagicMock()
+        fake_cipher.decrypt.return_value = b""
+
+        def fake_new(key, mode=None, iv=None):
+            captured["key"] = key
+            return fake_cipher
+
+        monkeypatch.setattr(cipher_module, "new", fake_new)
+        monkeypatch.setattr(decryptor_module, "DPAPI_BLOB", lambda data: self._fake_blob(crypt_algo))
+
+        mk = MasterkeyInfo(guid="g", blob=b"x")
+        mk._sha1 = "00" * 20
+        _decrypt_dpapi_blob(b"dpapi-blob", mk)
+
+        assert len(captured["key"]) == expected_key_bytes
+        assert captured["key"] == b"\x11" * expected_key_bytes
+
+
+class TestDecryptDpapiBlobVerification:
+    """Crypto verification and rich logging regressions."""
+
+    @staticmethod
+    def _blob(sign: bytes, data: bytes = b"\x00" * 16) -> dict:
+        class _Blob(dict):
+            def __init__(self, **kwargs):
+                super().__init__(**kwargs)
+                self.rawData = b"\x00" * 20 + b"payload" + sign + b"\x00" * 4
+
+            def deriveKey(self, session_key):
+                return b"\x11" * 32
+
+            def __len__(self):
+                return len(self.rawData)
+
+        return _Blob(HashAlgo=0x8004, Salt=b"salt", CryptAlgo=0x6611, Data=data, HMac=b"h" * 20, Sign=sign)
+
+    def test_bad_hmac_returns_none(self, monkeypatch):
+        """A blob with valid padding but a bad signature must be rejected."""
+        fake_cipher = MagicMock()
+        fake_cipher.decrypt.return_value = b"\x10" * 16
+        monkeypatch.setattr(AES, "new", lambda *a, **k: fake_cipher)
+        monkeypatch.setattr(decryptor_module, "DPAPI_BLOB", lambda data: self._blob(b"nope"))
+
+        mk = MasterkeyInfo(guid="g", blob=b"x")
+        mk.key = b"k" * 16
+
+        assert _decrypt_dpapi_blob(b"dpapi-blob", mk) is None
+
+    def test_valid_hmac_returns_cleartext(self, monkeypatch):
+        """A correctly signed blob returns the unpadded cleartext."""
+        from Cryptodome.Hash import HMAC, SHA1
+
+        key = b"k" * 16
+        hmac_key = b"h" * 20
+        payload = b"payload"
+        hmac3 = HMAC.new(SHA1.new(key).digest(), hmac_key, SHA1)
+        hmac3.update(payload)
+        fake_blob = self._blob(hmac3.digest())
+
+        fake_cipher = MagicMock()
+        fake_cipher.decrypt.return_value = b"cleartext" + bytes([7]) * 7  # 16 bytes, PKCS7 padded
+        monkeypatch.setattr(AES, "new", lambda *a, **k: fake_cipher)
+        monkeypatch.setattr(decryptor_module, "DPAPI_BLOB", lambda data: fake_blob)
+
+        mk = MasterkeyInfo(guid="g", blob=b"x")
+        mk.key = key
+
+        assert _decrypt_dpapi_blob(b"dpapi-blob", mk) == b"cleartext"
+
+    def test_invalid_padding_returns_none(self, monkeypatch):
+        """Unpad errors must fail the decrypt instead of returning garbage."""
+        fake_cipher = MagicMock()
+        fake_cipher.decrypt.return_value = b"\x00" * 16  # Invalid PKCS7 padding
+        monkeypatch.setattr(AES, "new", lambda *a, **k: fake_cipher)
+        monkeypatch.setattr(decryptor_module, "DPAPI_BLOB", lambda data: self._blob(b"sign"))
+
+        mk = MasterkeyInfo(guid="g", blob=b"x")
+        mk.key = b"k" * 16
+
+        assert _decrypt_dpapi_blob(b"dpapi-blob", mk) is None
+
+    def test_dpapi_decryptor_uses_rich_logging_helpers(self):
+        """DPAPI decryptor must not use stdlib logging with no configured handler."""
+        assert not hasattr(decryptor_module, "logging")
+        with patch("taskhound.dpapi.decryptor.info") as mock_info:
+            DPAPIDecryptor(MagicMock(), "0x" + "aa" * 20)
+        mock_info.assert_called_once()

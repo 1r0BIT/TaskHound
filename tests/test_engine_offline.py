@@ -609,3 +609,223 @@ class TestOfflineWithHighValueLoader:
 
             # Test passes if no errors - HV is passed through to classify_task
             assert isinstance(result, list)
+
+
+VALID_TASK_XML_UTF16 = b"\xff\xfe" + VALID_TASK_XML.decode("utf-8").encode("utf-16-le")
+
+
+class TestOfflineDirectoryLayouts:
+    """Regression tests for single-host detection and task-root walking."""
+
+    def _process(self, offline_dir, **kwargs):
+        all_rows = []
+        with patch("taskhound.engine.offline.good"), \
+             patch("taskhound.engine.offline.info"), \
+             patch("taskhound.engine.offline.warn"):
+            process_offline_directory(
+                offline_dir=offline_dir,
+                hv=None,
+                show_unsaved_creds=True,
+                include_local=True,
+                all_rows=all_rows,
+                debug=False,
+                no_ldap=True,
+                **kwargs,
+            )
+        return all_rows
+
+    def test_flat_xml_directory_with_trailing_slash(self, tmp_path):
+        """Flat XML directory is single-host; trailing slash must not blank the hostname."""
+        host_dir = tmp_path / "FLATHOST"
+        host_dir.mkdir()
+        (host_dir / "Task1.xml").write_bytes(VALID_TASK_XML_UTF16)
+
+        rows = self._process(str(host_dir) + os.sep)
+
+        assert [r.host for r in rows] == ["FLATHOST"]
+
+    def test_dot_offline_dir_uses_actual_directory_name(self, tmp_path, monkeypatch):
+        """'.' and '..' must resolve to the real directory basename, not '.' or '..'."""
+        host_dir = tmp_path / "DOTHOST"
+        host_dir.mkdir()
+        (host_dir / "Task1.xml").write_bytes(VALID_TASK_XML_UTF16)
+        child_dir = host_dir / "child"
+        child_dir.mkdir()
+
+        monkeypatch.chdir(host_dir)
+        assert [r.host for r in self._process(".")] == ["DOTHOST"]
+
+        monkeypatch.chdir(child_dir)
+        assert [r.host for r in self._process("..")] == ["DOTHOST"]
+
+    def test_live_backup_tasks_layout_uses_host_dir_name(self, tmp_path):
+        """<host>/tasks/Windows/System32/Tasks must not treat 'tasks' as the host."""
+        host_dir = tmp_path / "LIVEHOST"
+        task_dir = host_dir / "tasks" / "Windows" / "System32" / "Tasks"
+        task_dir.mkdir(parents=True)
+        (task_dir / "Task1").write_bytes(VALID_TASK_XML_UTF16)
+
+        rows = self._process(str(host_dir))
+
+        assert len(rows) == 1
+        assert rows[0].host == "LIVEHOST"
+
+    def test_parent_of_hosts_layout_still_supported(self, tmp_path):
+        """Parent directory with per-host subdirectories processes each host separately."""
+        layouts = {
+            "HOSTA": ("tasks", "Windows", "System32", "Tasks"),
+            "HOSTB": ("Windows", "System32", "Tasks"),
+        }
+        for host, parts in layouts.items():
+            task_dir = tmp_path.joinpath(host, *parts)
+            task_dir.mkdir(parents=True)
+            (task_dir / "Task1").write_bytes(VALID_TASK_XML_UTF16)
+
+        rows = self._process(str(tmp_path))
+
+        assert sorted(r.host for r in rows) == ["HOSTA", "HOSTB"]
+
+    def test_only_task_root_files_are_counted_and_parsed(self, tmp_path):
+        """Masterkey/credential blobs are neither counted nor passed to the XML parser."""
+        host_dir = tmp_path / "BLOBHOST"
+        task_dir = host_dir / "Windows" / "System32" / "Tasks"
+        task_dir.mkdir(parents=True)
+        (task_dir / "Task1").write_bytes(VALID_TASK_XML_UTF16)
+        (host_dir / "masterkeys").mkdir()
+        (host_dir / "masterkeys" / "12345678-1234-1234-1234-123456789abc").write_bytes(b"MK-BLOB")
+        (host_dir / "credentials").mkdir()
+        (host_dir / "credentials" / "CRED001").write_bytes(b"CRED-BLOB")
+
+        from taskhound.parsers.task_xml import parse_task_xml as real_parse
+
+        all_rows = []
+        with patch("taskhound.engine.offline.parse_task_xml", wraps=real_parse) as mock_parse, \
+             patch("taskhound.engine.offline.good") as mock_good, \
+             patch("taskhound.engine.offline.info"), \
+             patch("taskhound.engine.offline.warn"):
+            process_offline_directory(
+                offline_dir=str(host_dir),
+                hv=None,
+                show_unsaved_creds=True,
+                include_local=True,
+                all_rows=all_rows,
+                debug=False,
+                no_ldap=True,
+            )
+
+        assert len(all_rows) == 1
+        assert mock_parse.call_count == 1
+        assert mock_parse.call_args.args[0] == VALID_TASK_XML_UTF16
+        assert any("Processing 1 XML files" in str(call.args[0]) for call in mock_good.call_args_list)
+
+    def test_dot_offline_dir_preserves_hostname_override(self, tmp_path, monkeypatch):
+        """Explicit hostname override still wins when offline_dir is '.'."""
+        host_dir = tmp_path / "DOTHOST"
+        host_dir.mkdir()
+        (host_dir / "Task1.xml").write_bytes(VALID_TASK_XML_UTF16)
+
+        monkeypatch.chdir(host_dir)
+        rows = self._process(".", hostname="OVERRIDE")
+
+        assert [r.host for r in rows] == ["OVERRIDE"]
+
+    def test_hostname_override_used_for_single_host(self, tmp_path):
+        """Explicit hostname overrides the temp/directory basename for row.host."""
+        host_dir = tmp_path / "taskhound_REALHOST_xyz"
+        task_dir = host_dir / "Windows" / "System32" / "Tasks"
+        task_dir.mkdir(parents=True)
+        (task_dir / "Task1").write_bytes(VALID_TASK_XML_UTF16)
+
+        rows = self._process(str(host_dir), hostname="REALHOST")
+
+        assert [r.host for r in rows] == ["REALHOST"]
+
+
+class TestOfflineDecryptedCredentialOutput:
+    """Decrypted creds must flow into both offline format_block branches."""
+
+    def _write_task_files(self, host_dir):
+        host_dir.mkdir(parents=True, exist_ok=True)
+        (host_dir / "Task1.xml").write_bytes(VALID_TASK_XML_UTF16)
+        (host_dir / "Task2.xml").write_bytes(VALID_TASK_XML_UTF16)
+
+    def _cred(self):
+        from types import SimpleNamespace
+
+        return SimpleNamespace(username="DOMAIN\\admin", password="Secret!123")
+
+    def _classify_side_effect(self):
+        from taskhound.classification import ClassificationResult
+        from taskhound.classification import classify_task as real_classify
+
+        results = [
+            ClassificationResult(task_type="TIER-0", reason="Tier 0 admin", should_include=True),
+            ClassificationResult(task_type="TASK", should_include=True),
+        ]
+
+        def side_effect(**kwargs):
+            assert real_classify is not None
+            return results.pop(0)
+
+        return side_effect
+
+    def test_concise_priv_and_task_blocks_include_password(self, tmp_path):
+        host_dir = tmp_path / "HOST1"
+        self._write_task_files(host_dir)
+        rows = []
+
+        with patch("taskhound.engine.offline.classify_task", side_effect=self._classify_side_effect()), \
+             patch("taskhound.engine.offline.good"), patch("taskhound.engine.offline.warn"):
+            lines = _process_offline_host(
+                "HOST1", str(host_dir), None, True, False, rows, False,
+                no_ldap=True, concise=True, decrypted_creds=[self._cred()],
+            )
+
+        priv_line = next(line for line in lines if "[TIER-0]" in line)
+        task_line = next(line for line in lines if "[TASK]" in line)
+        assert "PWD: Secret!123" in priv_line
+        assert "PWD: Secret!123" in task_line
+
+    def test_verbose_priv_and_task_blocks_show_decrypted_pwd(self, tmp_path):
+        host_dir = tmp_path / "HOST2"
+        self._write_task_files(host_dir)
+        rows = []
+
+        with patch("taskhound.engine.offline.classify_task", side_effect=self._classify_side_effect()), \
+             patch("taskhound.engine.offline.good"), patch("taskhound.engine.offline.warn"):
+            lines = _process_offline_host(
+                "HOST2", str(host_dir), None, True, False, rows, False,
+                no_ldap=True, concise=False, decrypted_creds=[self._cred()],
+            )
+
+        pwd_lines = [line for line in lines if "Decrypted Pwd" in line]
+        assert len(pwd_lines) == 2
+        assert all("Secret!123" in line for line in pwd_lines)
+
+    def test_process_offline_directory_forwards_decrypted_creds(self, tmp_path):
+        host_dir = tmp_path / "HOST3"
+        self._write_task_files(host_dir)
+        (host_dir / "masterkeys").mkdir()
+        (host_dir / "credentials").mkdir()
+        rows = []
+
+        with patch(
+            "taskhound.engine.offline._process_offline_dpapi_decryption",
+            return_value=([], [self._cred()]),
+        ), patch("taskhound.engine.offline.classify_task", side_effect=self._classify_side_effect()), \
+             patch("taskhound.engine.offline.good"), patch("taskhound.engine.offline.info"), \
+             patch("taskhound.engine.offline.warn"):
+            lines = process_offline_directory(
+                offline_dir=str(host_dir),
+                hv=None,
+                show_unsaved_creds=True,
+                include_local=False,
+                all_rows=rows,
+                debug=False,
+                no_ldap=True,
+                dpapi_key="deadbeef",
+                concise=True,
+            )
+
+        output = "\n".join(lines)
+        assert output.count("PWD: Secret!123") == 2

@@ -116,7 +116,6 @@ class ServiceCredential:
     account: str
     password: str
     lsa_secret_name: str  # _SC_<ServiceName>
-    is_gmsa: bool = False  # True if extracted from _SC_GMSA_ key
 
 
 @dataclass
@@ -135,7 +134,6 @@ class LSAExtractionResult:
     gmsa_credentials: list[GMSACredential] = field(default_factory=list)
     dpapi_userkey: str | None = None  # hex string, e.g. "0x1a2b3c..."
     dpapi_machinekey: str | None = None  # hex string
-    raw_secrets: list[str] = field(default_factory=list)  # all captured secret strings
     credential_guard: bool | None = None  # host Credential Guard status
 
 
@@ -173,7 +171,6 @@ def extract_lsa_secrets(
     from impacket.examples.regsecrets import LSASecrets, RemoteOperations
 
     remote_ops = None
-    lsa_secrets = None
     result = LSAExtractionResult()
     captured: list[tuple] = []
 
@@ -217,8 +214,6 @@ def extract_lsa_secrets(
         for _secret_type, secret_str in captured:
             if not secret_str:
                 continue
-
-            result.raw_secrets.append(secret_str)
 
             # Parse DPAPI_SYSTEM secret
             if "dpapi_userkey:" in secret_str:
@@ -271,27 +266,40 @@ def extract_lsa_secrets(
                 lsa_secret_name="",
             ))
 
-        # Match credentials to service names via SCM lookup
+        # Match credentials to service names via SCM lookup.
+        # Only exact account matches are accepted ((Unknown User) secrets carry no
+        # account information and must not be attached to services), and each
+        # captured secret is consumed by at most one service.
         if service_names and hasattr(remote_ops, "getServiceAccount"):
+            unmatched = list(result.service_credentials)
             matched: list[ServiceCredential] = []
-            for svc_name in service_names:
+            for svc_name in sorted(service_names):
                 try:
                     svc_account = remote_ops.getServiceAccount(svc_name)
                 except Exception:
                     svc_account = None
 
-                if svc_account:
-                    for cred in result.service_credentials:
-                        cred_user = cred.account.split("\\")[-1].lower() if "\\" in cred.account else cred.account.lower()
-                        svc_user = svc_account.split("\\")[-1].lower() if "\\" in svc_account else svc_account.lower()
-                        if cred_user == svc_user or cred.account == "(Unknown User)":
-                            matched.append(ServiceCredential(
-                                service_name=svc_name,
-                                account=svc_account,
-                                password=cred.password,
-                                lsa_secret_name=f"_SC_{svc_name}",
-                            ))
-                            break
+                if not svc_account or svc_account == "(Unknown User)":
+                    continue
+
+                svc_user = svc_account.split("\\")[-1].lower()
+                match_index = None
+                for index, cred in enumerate(unmatched):
+                    if cred.account == "(Unknown User)":
+                        continue
+                    cred_user = cred.account.split("\\")[-1].lower()
+                    if cred_user == svc_user:
+                        match_index = index
+                        break
+
+                if match_index is not None:
+                    cred = unmatched.pop(match_index)
+                    matched.append(ServiceCredential(
+                        service_name=svc_name,
+                        account=svc_account,
+                        password=cred.password,
+                        lsa_secret_name=f"_SC_{svc_name}",
+                    ))
 
             if matched:
                 result.service_credentials = matched
@@ -314,23 +322,7 @@ def extract_lsa_secrets(
         return result
 
     finally:
-        if lsa_secrets:
-            with contextlib.suppress(Exception):
-                lsa_secrets.finish()
         if remote_ops:
             with contextlib.suppress(Exception):
                 remote_ops.finish()
         log_debug(f"{host}: LSA extraction cleanup complete")
-
-
-# Legacy alias for backwards compatibility with Phase 5 code
-def extract_service_credentials(
-    smb: Any,
-    host: str,
-    service_names: set[str] | None = None,
-    kerberos: bool = False,
-    dc_host: str | None = None,
-) -> list[ServiceCredential]:
-    """Extract service credentials only (legacy wrapper)."""
-    result = extract_lsa_secrets(smb, host, service_names, kerberos, dc_host)
-    return result.service_credentials

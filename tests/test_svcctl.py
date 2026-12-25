@@ -99,6 +99,49 @@ class TestEnumerateServices:
 
     @patch("taskhound.smb.svcctl.transport")
     @patch("taskhound.smb.svcctl.scmr")
+    def test_default_named_service_with_domain_account_is_returned(self, mock_scmr, mock_transport):
+        """Built-in-name prefilter must not hide re-designated services (e.g. Spooler)."""
+        smb = MagicMock()
+        mock_rpc = MagicMock()
+        mock_dce = MagicMock()
+        mock_transport.DCERPCTransportFactory.return_value = mock_rpc
+        mock_rpc.get_dce_rpc.return_value = mock_dce
+
+        mock_scmr.hROpenSCManagerW.return_value = {"lpScHandle": b"sc_handle"}
+        mock_scmr.SERVICE_WIN32_OWN_PROCESS = 0x10
+        mock_scmr.SERVICE_WIN32_SHARE_PROCESS = 0x20
+        mock_scmr.SERVICE_STATE_ALL = 0x03
+        mock_scmr.SC_MANAGER_ENUMERATE_SERVICE = 0x0004
+        mock_scmr.SERVICE_QUERY_CONFIG = 0x0001
+        mock_scmr.MSRPC_UUID_SCMR = "uuid"
+
+        mock_scmr.hREnumServicesStatusW.return_value = [
+            {
+                "lpServiceName": "Spooler\x00",
+                "lpDisplayName": "Print Spooler\x00",
+                "ServiceStatus": {
+                    "dwCurrentState": 0x04,
+                    "dwServiceType": 0x10,
+                },
+            }
+        ]
+        mock_scmr.hROpenServiceW.return_value = {"lpServiceHandle": b"svc_handle"}
+        mock_scmr.hRQueryServiceConfigW.return_value = {
+            "lpServiceConfig": {
+                "lpServiceStartName": "CORP\\svc_spool\x00",
+                "lpBinaryPathName": "C:\\Windows\\System32\\spoolsv.exe\x00",
+                "dwStartType": 0x02,
+            }
+        }
+
+        services = enumerate_services(smb, "print01")
+
+        assert len(services) == 1
+        assert services[0]["name"] == "Spooler"
+        assert services[0]["account"] == "CORP\\svc_spool"
+
+    @patch("taskhound.smb.svcctl.transport")
+    @patch("taskhound.smb.svcctl.scmr")
     def test_returns_empty_on_rpc_error(self, mock_scmr, mock_transport):
         from impacket.dcerpc.v5.rpcrt import DCERPCException
 

@@ -70,6 +70,25 @@ class TestIsDomainAccount:
         assert is_domain_account("") is False
         assert is_domain_account(None) is False
 
+    @pytest.mark.parametrize("account", [
+        ".\\Administrator",
+        ".\\svc_sql",
+        "NT AUTHORITY\\admin",
+        "NT SERVICE\\MSSQLSERVER",
+        "BUILTIN\\Administrators",
+        "IIS APPPOOL\\DefaultAppPool",
+    ])
+    def test_local_and_builtin_rejected(self, account):
+        assert is_domain_account(account) is False
+
+    @pytest.mark.parametrize("account", [
+        "CORP\\Administrator",
+        "CORP\\admin",
+        "admin@corp.local",
+    ])
+    def test_domain_accounts_retained(self, account):
+        assert is_domain_account(account) is True
+
 
 class TestFilterDomainServices:
     def _svc(self, account):
@@ -119,3 +138,26 @@ class TestFilterDomainServices:
         local = {"administrator"}
         result = filter_domain_services(services, local_accounts=local)
         assert len(result) == 0
+
+    @pytest.mark.parametrize("local_accounts", [None, set()])
+    def test_dot_prefix_excluded_without_local_accounts(self, local_accounts):
+        """Local-prefixed accounts are excluded even when SAMR enumeration gave no names."""
+        services = [
+            self._svc(".\\Administrator"),
+            self._svc(".\\svc_sql"),
+            self._svc("CORP\\Administrator"),
+            self._svc("sqladmin@corp.local"),
+        ]
+        result = filter_domain_services(services, local_accounts=local_accounts)
+        assert [s["account"] for s in result] == ["CORP\\Administrator", "sqladmin@corp.local"]
+
+    @pytest.mark.parametrize("account", [
+        "NT AUTHORITY\\admin",
+        "NT SERVICE\\svc",
+        "BUILTIN\\Administrators",
+        "IIS APPPOOL\\DefaultAppPool",
+    ])
+    def test_local_authority_accounts_excluded(self, account):
+        services = [self._svc(account), self._svc("CORP\\admin")]
+        result = filter_domain_services(services)
+        assert [s["account"] for s in result] == ["CORP\\admin"]

@@ -12,6 +12,7 @@ from taskhound.parsers.highvalue import (
     TIER0_SIDS,
     HighValueLoader,
     _analyze_password_freshness,
+    normalize_account,
 )
 
 
@@ -817,3 +818,206 @@ class TestTier0SIDsConstant:
         """Each SID has a descriptive name."""
         for sid, name in TIER0_SIDS.items():
             assert name, f"SID {sid} has no descriptive name"
+
+
+class TestNormalizeAccount:
+    """Tests for the shared account-normalization helper."""
+
+    def test_strips_domain_prefix(self):
+        assert normalize_account("CORP\\Admin") == "admin"
+
+    def test_strips_upn_suffix(self):
+        assert normalize_account("admin@corp.local") == "admin"
+
+    def test_sid_uses_resolved_account(self):
+        sid = "S-1-5-21-1234-5678-9012-500"
+        assert normalize_account(sid, "CORP\\admin") == "admin"
+        assert normalize_account(sid, "admin@corp.local") == "admin"
+
+    def test_unresolved_sid_keeps_sid_lowercase(self):
+        assert normalize_account("S-1-5-21-1234-5678-9012-500") == "s-1-5-21-1234-5678-9012-500"
+
+    def test_empty_inputs(self):
+        assert normalize_account(None) == ""
+        assert normalize_account("") == ""
+        assert normalize_account("   ") == ""
+
+
+class TestLoadTraditionalRealFiles:
+    """Real-loader regressions for legacy CSV/JSON loading and lookups."""
+
+    GROUP_SID = "S-1-5-21-1234-5678-9012-512"
+    USER_SID = "S-1-5-21-1234-5678-9012-500"
+
+    def _load_json(self, tmp_path, data, monkeypatch):
+        path = tmp_path / "hv.json"
+        path.write_text(json.dumps(data), encoding="utf-8")
+        monkeypatch.setattr("taskhound.parsers.highvalue.good", lambda *_: None)
+        loader = HighValueLoader(str(path))
+        assert loader.load() is True
+        return loader
+
+    def test_json_parses_groups_and_group_names_independently(self, tmp_path, monkeypatch):
+        loader = self._load_json(
+            tmp_path,
+            [
+                {
+                    "SamAccountName": "admin",
+                    "sid": self.USER_SID,
+                    "groups": [self.GROUP_SID],
+                    "group_names": ["Domain Admins"],
+                }
+            ],
+            monkeypatch,
+        )
+        user = loader.hv_users["admin"]
+        assert user["groups"] == [self.GROUP_SID]
+        assert user["group_names"] == ["Domain Admins"]
+        assert loader.check_tier0("CORP\\admin") == (True, ["TIER0 Group Membership"])
+
+    def test_json_legacy_groups_with_names_fallback(self, tmp_path, monkeypatch):
+        loader = self._load_json(
+            tmp_path,
+            [
+                {
+                    "SamAccountName": "admin",
+                    "sid": self.USER_SID,
+                    "groups": ["Domain Admins"],
+                }
+            ],
+            monkeypatch,
+        )
+        user = loader.hv_users["admin"]
+        assert user["groups"] == []
+        assert user["group_names"] == ["Domain Admins"]
+
+    def test_csv_mixed_case_headers_load(self, tmp_path, monkeypatch):
+        path = tmp_path / "hv.csv"
+        path.write_text(
+            "SAMACCOUNTNAME,SID,GROUPS,GROUP_NAMES,ENABLED\n"
+            f'ADMIN,{self.USER_SID},"[""{self.GROUP_SID}""]","[""Domain Admins""]",false\n',
+            encoding="utf-8",
+        )
+        monkeypatch.setattr("taskhound.parsers.highvalue.good", lambda *_: None)
+        loader = HighValueLoader(str(path))
+        assert loader.load() is True
+        assert "admin" in loader.hv_users
+        user = loader.hv_users["admin"]
+        assert user["groups"] == [self.GROUP_SID]
+        assert user["group_names"] == ["Domain Admins"]
+        assert user["enabled"] == "false"
+        assert loader.is_account_enabled("admin@corp.local") is False
+
+    def test_all_props_dict_mixed_case_keys(self, tmp_path, monkeypatch):
+        loader = self._load_json(
+            tmp_path,
+            [
+                {
+                    "SAMACCOUNTNAME": "admin",
+                    "ALL_PROPS": {
+                        "ObjectId": self.USER_SID,
+                        "Enabled": True,
+                        "pwdlastset": 1735689600.0,
+                    },
+                }
+            ],
+            monkeypatch,
+        )
+        user = loader.hv_users["admin"]
+        assert user["sid"] == self.USER_SID
+        assert loader.is_account_enabled("CORP\\admin") is True
+
+    def test_all_props_csv_string_mixed_case(self, tmp_path, monkeypatch):
+        path = tmp_path / "hv.csv"
+        path.write_text(
+            "SamAccountName,all_props,group_sids,groups\n"
+            f"admin,\"{{'OBJECTID': '{self.USER_SID}', 'PWDLASTSET': 1735689600.0}}\","
+            f'"[""{self.GROUP_SID}""]","[""Domain Admins""]"\n',
+            encoding="utf-8",
+        )
+        monkeypatch.setattr("taskhound.parsers.highvalue.warn", lambda *_: None)
+        loader = HighValueLoader(str(path))
+        assert loader.load() is True
+        user = loader.hv_users["admin"]
+        assert user["sid"] == self.USER_SID
+        assert user["groups"] == [self.GROUP_SID]
+        assert user["group_names"] == ["Domain Admins"]
+
+    def test_upn_lookups(self, tmp_path, monkeypatch):
+        loader = self._load_json(
+            tmp_path,
+            [
+                {
+                    "SamAccountName": "admin",
+                    "sid": self.USER_SID,
+                    "groups": [self.GROUP_SID],
+                    "group_names": ["Domain Admins"],
+                    "enabled": False,
+                    "pwdlastset": 1735689600.0,
+                }
+            ],
+            monkeypatch,
+        )
+        assert loader.is_account_enabled("admin@corp.local") is False
+        assert loader.check_highvalue("admin@corp.local") is True
+        assert loader.check_tier0("admin@corp.local")[0] is True
+        status, _ = loader.analyze_password_age("admin@corp.local", "2025-06-01T00:00:00")
+        assert status == "GOOD"
+
+
+class TestAnalyzePasswordAgeNow:
+    """Date-independent service password analysis (relative to scan time)."""
+
+    @pytest.fixture
+    def loaded_loader(self):
+        loader = HighValueLoader("/test.json")
+        loader.hv_users = {
+            "old_user": {
+                "sid": "S-1-5-21-1234-5678-9012-1001",
+                "pwdlastset": datetime(2025, 1, 1, 12, 0, 0, tzinfo=UTC),
+            },
+            "fresh_user": {
+                "sid": "S-1-5-21-1234-5678-9012-1002",
+                "pwdlastset": datetime(2025, 5, 25, 12, 0, 0, tzinfo=UTC),
+            },
+            "no_pwd": {"sid": "S-1-5-21-1234-5678-9012-1003", "pwdlastset": None},
+        }
+        loader.hv_sids = {
+            "S-1-5-21-1234-5678-9012-1001": dict(loader.hv_users["old_user"], sam="old_user"),
+            "S-1-5-21-1234-5678-9012-1002": dict(loader.hv_users["fresh_user"], sam="fresh_user"),
+            "S-1-5-21-1234-5678-9012-1003": dict(loader.hv_users["no_pwd"], sam="no_pwd"),
+        }
+        loader.loaded = True
+        return loader
+
+    def test_old_password_relative_to_scan_time(self, loaded_loader):
+        now = datetime(2025, 6, 1, tzinfo=UTC)
+        risk, explanation = loaded_loader.analyze_password_age_now("CORP\\old_user", now=now)
+        assert risk == "OLD"
+        assert "password last set 2025-01-01" in explanation
+        assert "150 days ago" in explanation
+
+    def test_fresh_password_relative_to_scan_time(self, loaded_loader):
+        now = datetime(2025, 6, 1, tzinfo=UTC)
+        risk, explanation = loaded_loader.analyze_password_age_now("fresh_user@corp.local", now=now)
+        assert risk == "INFO"
+        assert "password last set 2025-05-25" in explanation
+
+    def test_missing_password_date_unknown(self, loaded_loader):
+        risk, _ = loaded_loader.analyze_password_age_now("CORP\\no_pwd")
+        assert risk == "UNKNOWN"
+
+    def test_unknown_user(self, loaded_loader):
+        risk, _ = loaded_loader.analyze_password_age_now("CORP\\nobody")
+        assert risk == "UNKNOWN"
+
+    def test_sid_lookup(self, loaded_loader):
+        now = datetime(2025, 6, 1, tzinfo=UTC)
+        risk, _ = loaded_loader.analyze_password_age_now("S-1-5-21-1234-5678-9012-1001", now=now)
+        assert risk == "OLD"
+
+    def test_task_date_none_still_unknown_for_freshness(self):
+        pwd = datetime(2025, 1, 1, tzinfo=UTC)
+        status, explanation = _analyze_password_freshness(None, pwd)
+        assert status == "UNKNOWN"
+        assert "Insufficient" in explanation

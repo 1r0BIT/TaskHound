@@ -1,5 +1,6 @@
 # Tests for task classification logic.
 
+import json
 from unittest.mock import MagicMock, patch
 
 from taskhound.classification import (
@@ -771,3 +772,85 @@ class TestClassifyTaskBareName:
             tier0_cache={"svc_x": (True, ["Domain Admins"])},
         )
         assert result.task_type == "TASK"
+
+
+class TestClassificationNormalization:
+    """Real-loader regression tests for normalized account lookups (P1-1)."""
+
+    TIER0_GROUP_SID = "S-1-5-21-1234-5678-9012-512"
+    ADMIN_SID = "S-1-5-21-1234-5678-9012-500"
+
+    def _real_hv(self, tmp_path):
+        from taskhound.parsers.highvalue import HighValueLoader
+
+        data = [
+            {
+                "SamAccountName": "admin",
+                "sid": self.ADMIN_SID,
+                "groups": [self.TIER0_GROUP_SID],
+                "group_names": ["Domain Admins"],
+                "enabled": False,
+                # 2025-01-01T00:00:00Z
+                "pwdlastset": 1735689600.0,
+            }
+        ]
+        path = tmp_path / "hv.json"
+        path.write_text(json.dumps(data), encoding="utf-8")
+        loader = HighValueLoader(str(path))
+        assert loader.load() is True
+        return loader
+
+    def test_upn_task_disabled_and_password_analysis(self, tmp_path):
+        hv = self._real_hv(tmp_path)
+        row = TaskRow(
+            host="host.corp.local",
+            path="\\AdminTask",
+            runas="admin@corp.local",
+            credentials_hint="stored_credentials",
+        )
+        meta = {"date": "2025-06-01T00:00:00"}
+
+        result = classify_task(
+            row=row,
+            meta=meta,
+            runas="admin@corp.local",
+            rel_path="\\AdminTask",
+            hv=hv,
+            show_unsaved_creds=False,
+            include_local=False,
+        )
+
+        assert result.task_type == "TIER-0"
+        assert result.reason.startswith("[ACCOUNT DISABLED]")
+        assert result.password_analysis is not None
+        assert result.password_analysis.startswith("GOOD:")
+        assert row.password_analysis == result.password_analysis
+
+    def test_sid_task_resolved_runas_uses_pwd_cache(self):
+        from datetime import UTC, datetime
+
+        row = TaskRow(
+            host="host.corp.local",
+            path="\\RegularTask",
+            runas="S-1-5-21-1234-5678-9012-1107",
+            credentials_hint="stored_credentials",
+        )
+        pwd_cache = {"svcuser": datetime(2025, 1, 1, tzinfo=UTC)}
+        meta = {"date": "2025-06-01T00:00:00"}
+
+        with patch("taskhound.resolver.looks_like_domain_user", return_value=True):
+            result = classify_task(
+                row=row,
+                meta=meta,
+                runas="S-1-5-21-1234-5678-9012-1107",
+                rel_path="\\RegularTask",
+                hv=None,
+                show_unsaved_creds=False,
+                include_local=False,
+                pwd_cache=pwd_cache,
+                resolved_runas="CORP\\svcuser",
+            )
+
+        assert result.task_type == "TASK"
+        assert result.password_analysis is not None
+        assert result.password_analysis.startswith("GOOD:")

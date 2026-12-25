@@ -4,16 +4,19 @@ Tests for taskhound.output.summary module.
 
 from unittest.mock import MagicMock, patch
 
+from taskhound.models.service import ServiceRow
+from taskhound.models.task import TaskRow
 from taskhound.output.summary import print_decrypted_credentials, print_summary_table
 
 
 class TestPrintSummaryTable:
     """Tests for print_summary_table function."""
 
-    def test_empty_rows(self):
+    @patch("taskhound.output.summary.rich_summary_table")
+    def test_empty_rows(self, mock_table):
         """Test with empty rows list."""
-        # Should not raise
         print_summary_table([])
+        mock_table.assert_not_called()
 
     @patch("taskhound.output.summary.rich_summary_table")
     def test_single_host_single_task(self, mock_table):
@@ -91,6 +94,40 @@ class TestPrintSummaryTable:
 
         print_summary_table([mock_row])
         mock_table.assert_called_once()
+        host_stats = mock_table.call_args[0][0]
+        assert host_stats["DC01.lab.local"]["normal"] == 1
+
+    @patch("taskhound.output.summary.rich_summary_table")
+    def test_skipped_task_rows_not_counted(self, mock_table):
+        """SKIPPED rows are duplicates, not tasks."""
+        rows = [
+            TaskRow.skipped("DUP.lab.local", "Duplicate of DC01"),
+            {"host": "DC01.lab.local", "type": "TASK", "reason": ""},
+        ]
+
+        print_summary_table(rows)
+
+        host_stats = mock_table.call_args[0][0]
+        assert "DUP.lab.local" not in host_stats
+        assert host_stats["DC01.lab.local"]["normal"] == 1
+
+    @patch("taskhound.output.summary.rich_summary_table")
+    def test_skipped_task_row_alone_produces_no_table(self, mock_table):
+        print_summary_table([TaskRow.skipped("DUP.lab.local", "Duplicate of DC01")])
+        mock_table.assert_not_called()
+
+    @patch("taskhound.output.summary.rich_summary_table")
+    def test_skipped_service_rows_not_counted(self, mock_table):
+        rows = [
+            ServiceRow.skipped("DUP.lab.local", "Duplicate of DC01"),
+            ServiceRow(host="DC01.lab.local", service_name="Svc", type="SERVICE"),
+        ]
+
+        print_summary_table([], service_rows=rows)
+
+        host_stats = mock_table.call_args[0][0]
+        assert "DUP.lab.local" not in host_stats
+        assert host_stats["DC01.lab.local"]["services"] == 1
 
     @patch("taskhound.output.summary.rich_summary_table")
     def test_with_has_tier0_detection(self, mock_table):
@@ -144,6 +181,24 @@ class TestPrintDecryptedCredentials:
 
         result = print_decrypted_credentials(rows)
         assert result == 1
+        assert mock_console.print.call_count > 0
+
+    @patch("taskhound.output.summary.console")
+    def test_skipped_rows_with_passwords_not_counted(self, mock_console):
+        rows = [
+            {
+                "host": "DUP.lab.local",
+                "runas": "DOMAIN\\jsmith",
+                "path": "",
+                "decrypted_password": "Secret123!",
+                "type": "SKIPPED",
+            },
+            ServiceRow.skipped("DUP.lab.local", "Duplicate of DC01"),
+        ]
+
+        result = print_decrypted_credentials(rows, service_rows=rows[1:])
+        assert result == 0
+        mock_console.print.assert_not_called()
 
     @patch("taskhound.output.summary.console")
     def test_multiple_decrypted_passwords(self, mock_console):
@@ -208,6 +263,7 @@ class TestPrintDecryptedCredentials:
 
         result = print_decrypted_credentials([mock_row])
         assert result == 1
+        mock_row.to_dict.assert_called_once()
 
     @patch("taskhound.output.summary.console")
     def test_grouped_by_host(self, mock_console):

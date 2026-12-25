@@ -25,7 +25,6 @@ from impacket.smbconnection import SMBConnection
 from ..utils.cache_manager import get_cache
 from ..utils.logging import debug as log_debug
 from ..utils.logging import warn
-from .builtin_services import BUILTIN_SERVICE_NAMES
 
 _SVC_CACHE_CATEGORY = "service_configs"
 
@@ -105,7 +104,6 @@ def enumerate_services(
         services: list[dict[str, Any]] = []
         cache = get_cache()
         cache_hits = 0
-        builtin_skips = 0
 
         for svc in resp:
             svc_name = svc["lpServiceName"][:-1]  # strip null terminator
@@ -115,11 +113,6 @@ def enumerate_services(
 
             # Filter to Win32 services only
             if filter_win32_only and not (svc_type & _WIN32_SERVICE_TYPES):
-                continue
-
-            # Skip known Windows built-in services (always LocalSystem/LocalService/NetworkService)
-            if svc_name.lower() in BUILTIN_SERVICE_NAMES:
-                builtin_skips += 1
                 continue
 
             # Check cache before RPC round-trip
@@ -145,8 +138,6 @@ def enumerate_services(
                 "state": state,
             })
 
-        if builtin_skips:
-            log_debug(f"{host}: SVCCTL - skipped {builtin_skips} known built-in services")
         if cache_hits:
             log_debug(f"{host}: SVCCTL - {cache_hits} service configs from cache")
         log_debug(f"{host}: SVCCTL - enumerated {len(services)} Win32 services")

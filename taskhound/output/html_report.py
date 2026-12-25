@@ -13,6 +13,7 @@ from datetime import datetime
 from typing import Any
 
 from ..utils.helpers import netbios_from_fqdn
+from . import cred_status_display
 
 
 @dataclass
@@ -20,25 +21,12 @@ class SeverityScore:
     """Severity assessment for a scheduled task finding."""
 
     level: str  # CRITICAL, HIGH, MEDIUM, LOW, INFO
-    score: int  # 0-100 numeric score
     factors: list[str]  # Contributing risk factors
 
     @property
     def css_class(self) -> str:
         """Return CSS class for this severity level."""
         return f"severity-{self.level.lower()}"
-
-    @property
-    def badge_color(self) -> str:
-        """Return badge color for this severity level."""
-        colors = {
-            "CRITICAL": "#dc2626",  # Red
-            "HIGH": "#ea580c",  # Orange
-            "MEDIUM": "#ca8a04",  # Yellow
-            "LOW": "#2563eb",  # Blue
-            "INFO": "#6b7280",  # Gray
-        }
-        return colors.get(self.level, "#6b7280")
 
 
 def _get_row_value(row: Any, key: str, default: Any = "") -> Any:
@@ -108,37 +96,8 @@ def _normalize_username(username: str) -> str:
     return sam
 
 
-def _get_canonical_username(username: str, seen_usernames: dict[str, str]) -> str:
-    """Get the canonical display form (NETBIOS\\Username), deduplicating variations.
-
-    All variations of the same account (DOMAIN\\user, user@domain, bare user)
-    resolve to a single NETBIOS\\Username entry.
-    """
-    if not username:
-        return ""
-
-    normalized = _normalize_username(username)
-    if not normalized or normalized.upper().startswith("S-1-"):
-        return username
-
-    if normalized in seen_usernames:
-        return seen_usernames[normalized]
-
-    # Check if we've seen the same sam under a different domain key
-    sam = _extract_sam_from_any_format(username)
-    for seen_norm, seen_display in seen_usernames.items():
-        if _extract_sam_from_any_format(seen_norm) == sam:
-            # Same user — prefer the version with domain prefix
-            if "\\" in normalized and "\\" not in seen_norm:
-                # New one has domain, old didn't — upgrade
-                del seen_usernames[seen_norm]
-                break
-            else:
-                return seen_display
-
-    # Build display form: NETBIOS\Username (preserve original sam casing)
-    original_sam = _extract_sam_from_any_format(username)
-    # Restore original casing by finding sam in the raw username
+def _build_canonical_display(username: str, normalized: str) -> str:
+    """Build NETBIOS\\Username display form, preserving the original SAM casing."""
     u = username.strip()
     if "\\" in u:
         original_sam = u.rsplit("\\", 1)[1]
@@ -149,12 +108,46 @@ def _get_canonical_username(username: str, seen_usernames: dict[str, str]) -> st
 
     if "\\" in normalized:
         domain_part = normalized.split("\\", 1)[0].upper()
-        display = f"{domain_part}\\{original_sam}"
-    else:
-        display = username
+        return f"{domain_part}\\{original_sam}"
+    return username
 
-    seen_usernames[normalized] = display
+
+def _get_canonical_username(username: str, sam_index: dict[str, str]) -> str:
+    """Get the canonical display form (NETBIOS\\Username), deduplicating a SAM index.
+
+    All variations of the same account (DOMAIN\\user, user@domain, bare user)
+    resolve to a single NETBIOS\\Username entry. ``sam_index`` maps lowercase
+    bare SAM to canonical display, so lookups are O(1).
+    """
+    if not username:
+        return ""
+
+    normalized = _normalize_username(username)
+    if not normalized or normalized.upper().startswith("S-1-"):
+        return username
+
+    sam = _extract_sam_from_any_format(username)
+    seen_display = sam_index.get(sam)
+    if seen_display is not None:
+        # Same user — prefer the version with a domain prefix
+        if "\\" in normalized and "\\" not in seen_display:
+            display = _build_canonical_display(username, normalized)
+            sam_index[sam] = display
+            return display
+        return seen_display
+
+    display = _build_canonical_display(username, normalized)
+    sam_index[sam] = display
     return display
+
+
+def _has_stored_credentials(row: Any) -> bool:
+    """Whether a row represents stored credentials (task hint or service LSA secret)."""
+    if _get_row_value(row, "service_name", ""):
+        # Services always store credentials as LSA secrets
+        return True
+    creds_hint = str(_get_row_value(row, "credentials_hint", "") or "").lower()
+    return "stored" in creds_hint or "password" in creds_hint
 
 
 def _normalize_account_display(account: str) -> str:
@@ -224,18 +217,13 @@ def calculate_severity(row: Any) -> SeverityScore:
 
     # Handle connection failures immediately
     if task_type == "FAILURE":
-        return SeverityScore(level="INFO", score=0, factors=["Connection failed"])
+        return SeverityScore(level="INFO", factors=["Connection failed"])
 
     # Detect service rows (service_name only exists on ServiceRow)
     is_service = bool(_get_row_value(row, "service_name", ""))
 
     # Check for stored credentials
-    if is_service:
-        # Services always store credentials as LSA secrets
-        has_stored_creds = True
-    else:
-        creds_hint = str(_get_row_value(row, "credentials_hint", "")).lower()
-        has_stored_creds = "stored" in creds_hint or "password" in creds_hint
+    has_stored_creds = _has_stored_credentials(row)
 
     # Check credential status
     cred_valid = _get_row_value(row, "cred_password_valid", None)
@@ -255,10 +243,12 @@ def calculate_severity(row: Any) -> SeverityScore:
     if _get_row_value(row, "is_disabled_account", False):
         account_disabled = True
 
-    # Determine credential state
+    # Determine credential state (gate on cred_status: UNKNOWN/BLOCKED are not invalid)
     is_valid = cred_valid is True and cred_status != "stale"
     is_stale = cred_status == "stale"
-    is_outdated = cred_status == "invalid" or (cred_valid is False and not is_stale)
+    is_outdated = cred_status == "invalid" or (
+        cred_valid is False and cred_status not in ("stale", "unknown", "blocked")
+    )
     is_protected = cred_guard is True
 
     # Build factors list
@@ -286,6 +276,10 @@ def calculate_severity(row: Any) -> SeverityScore:
         factors.append("Password changed after last successful run (stale)")
     if is_outdated:
         factors.append("Password outdated/invalid")
+    elif cred_status == "blocked":
+        factors.append("Credentials blocked (account disabled/expired)")
+    elif cred_status == "unknown":
+        factors.append("Credential validity unconfirmed (task has not run)")
     if is_protected:
         factors.append("Credential Guard enabled (stored password unavailable offline; task remains hijackable)")
 
@@ -321,7 +315,7 @@ def calculate_severity(row: Any) -> SeverityScore:
         # Unknown task type
         level = "INFO"
 
-    return SeverityScore(level=level, score=0, factors=factors)
+    return SeverityScore(level=level, factors=factors)
 
 
 @dataclass
@@ -330,7 +324,6 @@ class AuditStatistics:
 
     total_hosts: int = 0
     total_tasks: int = 0
-    hosts_with_findings: int = 0
 
     # Severity counts
     critical_count: int = 0
@@ -341,21 +334,15 @@ class AuditStatistics:
 
     # Task type counts
     tier0_count: int = 0
-    priv_count: int = 0
-    task_count: int = 0
 
     # Service counts
     total_services: int = 0
     service_tier0_count: int = 0
-    service_priv_count: int = 0
 
     # Credential counts
-    stored_creds_count: int = 0
     decrypted_count: int = 0
-    valid_creds_count: int = 0
 
     # Account tracking
-    unique_accounts: int = 0
     tier0_accounts: list = field(default_factory=list)
 
     # Failure tracking
@@ -393,9 +380,8 @@ def calculate_statistics(rows: list[Any], service_rows: list[Any] | None = None)
         AuditStatistics with calculated values
     """
     hosts_seen = set()
-    hosts_with_findings = set()
-    unique_accounts_seen: dict[str, str] = {}  # normalized -> canonical display form
-    tier0_accounts_seen: dict[str, str] = {}   # normalized -> canonical display form
+    # SAM -> canonical display form (O(1) username dedup index)
+    tier0_accounts_seen: dict[str, str] = {}
     failures = []
 
     # Counters
@@ -405,65 +391,44 @@ def calculate_statistics(rows: list[Any], service_rows: list[Any] | None = None)
     low_count = 0
     info_count = 0
     tier0_count = 0
-    priv_count = 0
-    task_count = 0
-    stored_creds_count = 0
+    total_tasks = 0
     decrypted_count = 0
-    valid_creds_count = 0
 
     # Service counters
     total_services = 0
     service_tier0_count = 0
-    service_priv_count = 0
 
     for row in rows:
         host = _get_row_value(row, "host", "")
         task_type = str(_get_row_value(row, "type", "")).upper()
 
-        # Handle FAILURE rows separately
+        # Handle FAILURE rows separately; SKIPPED rows are not findings
         if task_type == "FAILURE":
             reason = _get_row_value(row, "reason", "Connection failed")
             failures.append({"host": host, "error": str(reason)})
+            continue
+        if task_type == "SKIPPED":
             continue
 
         # Track hosts
         if host:
             hosts_seen.add(host)
 
-        # Track accounts - prefer resolved name over SID, deduplicate variations
+        # TIER-0 account names (prefer resolved name over SID, deduplicate variations)
         runas_raw = _get_row_value(row, "runas", "")
         resolved_runas = _get_row_value(row, "resolved_runas", "")
         runas = resolved_runas if resolved_runas else runas_raw
-        if runas and not runas.startswith("S-1-"):
-            _get_canonical_username(runas, unique_accounts_seen)
 
-        # Task type counts
+        total_tasks += 1
         if task_type == "TIER-0":
             tier0_count += 1
             if runas and not runas.startswith("S-1-"):
                 _get_canonical_username(runas, tier0_accounts_seen)
-        elif task_type == "PRIV":
-            priv_count += 1
-        else:
-            task_count += 1
-
-        # Stored credentials
-        creds_hint = str(_get_row_value(row, "credentials_hint", "")).lower()
-        if "stored" in creds_hint:
-            stored_creds_count += 1
-            if host:
-                hosts_with_findings.add(host)
 
         # Decrypted passwords
         decrypted = _get_row_value(row, "decrypted_password", "")
         if decrypted and decrypted not in ("N/A", "", "-"):
             decrypted_count += 1
-
-        # Valid credentials (exclude stale — password changed since last run)
-        cred_valid = _get_row_value(row, "cred_password_valid", None)
-        cred_status_val = str(_get_row_value(row, "cred_status", "")).lower()
-        if cred_valid is True and cred_status_val != "stale":
-            valid_creds_count += 1
 
         # Calculate severity and count
         severity = calculate_severity(row)
@@ -490,25 +455,16 @@ def calculate_statistics(rows: list[Any], service_rows: list[Any] | None = None)
         host = _get_row_value(svc_row, "host", "")
         if host:
             hosts_seen.add(host)
-            hosts_with_findings.add(host)
 
-        # Track service accounts — use start_name (ServiceRow) or runas
+        # TIER-0 service accounts — use start_name (ServiceRow) or runas
         runas_raw = _get_row_value(svc_row, "start_name", "") or _get_row_value(svc_row, "runas", "")
         resolved_runas = _get_row_value(svc_row, "resolved_runas", "")
         runas = resolved_runas if resolved_runas else runas_raw
-        if runas and not runas.startswith("S-1-"):
-            _get_canonical_username(runas, unique_accounts_seen)
 
-        # Service type counts
         if svc_type == "TIER-0":
             service_tier0_count += 1
             if runas and not runas.startswith("S-1-"):
                 _get_canonical_username(runas, tier0_accounts_seen)
-        elif svc_type == "PRIV":
-            service_priv_count += 1
-
-        # Services always have stored credentials (LSA secrets)
-        stored_creds_count += 1
 
         # Decrypted passwords
         decrypted = _get_row_value(svc_row, "decrypted_password", "")
@@ -528,27 +484,18 @@ def calculate_statistics(rows: list[Any], service_rows: list[Any] | None = None)
         else:
             info_count += 1
 
-    total_tasks = tier0_count + priv_count + task_count
-
     return AuditStatistics(
         total_hosts=len(hosts_seen),
         total_tasks=total_tasks,
-        hosts_with_findings=len(hosts_with_findings),
         critical_count=critical_count,
         high_count=high_count,
         medium_count=medium_count,
         low_count=low_count,
         info_count=info_count,
         tier0_count=tier0_count,
-        priv_count=priv_count,
-        task_count=task_count,
         total_services=total_services,
         service_tier0_count=service_tier0_count,
-        service_priv_count=service_priv_count,
-        stored_creds_count=stored_creds_count,
         decrypted_count=decrypted_count,
-        valid_creds_count=valid_creds_count,
-        unique_accounts=len(unique_accounts_seen),
         tier0_accounts=list(tier0_accounts_seen.values()),
         failures=failures,
     )
@@ -577,7 +524,7 @@ def generate_audit_summary(
 
     for row in rows:
         task_type = str(_get_row_value(row, "type", "")).upper()
-        if task_type == "FAILURE":
+        if task_type in ("FAILURE", "SKIPPED"):
             continue
         severity = calculate_severity(row)
         findings.append((severity, row, "task"))
@@ -1988,21 +1935,33 @@ def _generate_finding_detail(row: Any, kind: str, finding_id: str) -> str:
         return f'<span class="detail-key">{html.escape(key)}</span><span class="detail-value">{value}</span>'
 
     if kind == "task":
-        # Task-specific details
+        # Task-specific details (real TaskRow fields)
         command = _get_row_value(row, "command", "") or ""
-        trigger = _get_row_value(row, "triggers", "") or _get_row_value(row, "trigger", "") or ""
+        arguments = _get_row_value(row, "arguments", "") or ""
+        trigger_type = _get_row_value(row, "trigger_type", "") or ""
         author = _get_row_value(row, "author", "") or ""
         date = _get_row_value(row, "date", "") or ""
-        last_run = _get_row_value(row, "last_run", "") or ""
-        return_code = _get_row_value(row, "return_code", "") or ""
-        cred_status = _get_row_value(row, "cred_status", "") or ""
+        last_run = _get_row_value(row, "cred_last_run", "") or ""
+        return_code = _get_row_value(row, "cred_return_code", "") or ""
+        cred_status = str(_get_row_value(row, "cred_status", "") or "").lower()
         cred_valid = _get_row_value(row, "cred_password_valid", None)
+        cred_hijackable = _get_row_value(row, "cred_hijackable", None)
+        password_analysis = _get_row_value(row, "password_analysis", "") or ""
         reason = _get_row_value(row, "reason", "") or ""
 
-        if command:
-            detail_html += _kv("Command", html.escape(str(command)))
-        if trigger:
-            detail_html += _kv("Trigger", html.escape(str(trigger)))
+        what = f"{command} {arguments}".strip() if arguments else command
+        if what:
+            detail_html += _kv("Command", html.escape(str(what)))
+
+        if trigger_type:
+            from .writer import _format_trigger_display
+
+            trigger_fields = {
+                key: _get_row_value(row, key, None)
+                for key in ("trigger_type", "start_boundary", "interval", "days_interval")
+            }
+            detail_html += _kv("Trigger", html.escape(_format_trigger_display(trigger_fields)))
+
         if author:
             detail_html += _kv("Author", html.escape(str(author)))
         if date:
@@ -2010,15 +1969,43 @@ def _generate_finding_detail(row: Any, kind: str, finding_id: str) -> str:
         if last_run:
             detail_html += _kv("Last Run", html.escape(str(last_run)))
         if return_code:
-            detail_html += _kv("Return Code", html.escape(str(return_code)))
-        if cred_status.lower() == "stale":
-            detail_html += _kv("Cred Validation", '<span style="color: var(--failure-light);">Stale (password changed after last run)</span>')
-        elif cred_valid is True:
-            detail_html += _kv("Cred Validation", '<span style="color: var(--success-light);">Valid</span>')
-        elif cred_valid is False:
-            detail_html += _kv("Cred Validation", '<span style="color: var(--failure-light);">Invalid</span>')
-        elif cred_status:
-            detail_html += _kv("Cred Validation", html.escape(str(cred_status)))
+            from .printer import format_return_code
+
+            detail_html += _kv("Return Code", html.escape(format_return_code(str(return_code))))
+
+        if password_analysis:
+            detail_html += _kv("Pwd Analysis", html.escape(str(password_analysis)))
+
+        if cred_status or cred_valid is not None:
+            display_status = cred_status
+            if not display_status:
+                display_status = "invalid" if cred_valid is False else "valid"
+            if display_status == "unknown":
+                status_text = "UNKNOWN"
+            elif display_status == "blocked":
+                status_text = "BLOCKED (account disabled/expired)"
+            elif display_status == "valid" and cred_valid is None:
+                status_text = "VALID"
+            else:
+                status_text = cred_status_display(
+                    display_status,
+                    cred_valid,
+                    cred_hijackable if cred_hijackable is not None else True,
+                    str(return_code) if return_code else None,
+                    None,
+                )
+            if display_status in ("stale", "invalid", "blocked"):
+                color = "var(--failure-light)"
+            elif cred_valid is True or (display_status == "valid" and cred_valid is None):
+                color = "var(--success-light)"
+            elif display_status == "unknown":
+                color = "var(--accent-light)"
+            else:
+                color = "var(--text-secondary)"
+            detail_html += _kv(
+                "Cred Validation",
+                f'<span style="color: {color};">{html.escape(status_text)}</span>',
+            )
         if reason:
             detail_html += _kv("Reason", html.escape(str(reason)))
 
@@ -2264,7 +2251,6 @@ def _generate_footer() -> str:
 def _generate_attack_path_summary(
     stats: AuditStatistics,
     findings: list[tuple[SeverityScore, Any, str]],
-    service_rows: list[Any] | None = None,
 ) -> str:
     """Generate a data-driven attack path narrative section."""
     total_findings = len(findings)
@@ -2299,16 +2285,18 @@ def _generate_attack_path_summary(
     paragraphs.append(opening)
 
     # --- Tier-0 paragraph (Domain Takeover risk) ---
+    # Only accounts with stored credentials support the "stored credentials" claim.
+    tier0_accounts: set[str] = set()
+    tier0_has_decrypted = False
     if stats.tier0_count > 0 or stats.service_tier0_count > 0:
-        tier0_accounts: set[str] = set()
-        tier0_has_decrypted = False
         for _severity, row, kind in findings:
-            if str(_get_row_value(row, "type", "")).upper() == "TIER-0":
+            if str(_get_row_value(row, "type", "")).upper() == "TIER-0" and _has_stored_credentials(row):
                 tier0_accounts.add(_normalize_account_display(_get_finding_account(row, kind)))
                 decrypted = _get_row_value(row, "decrypted_password", "")
                 if decrypted and decrypted not in ("N/A", "", "-"):
                     tier0_has_decrypted = True
 
+    if tier0_accounts:
         names = ", ".join(html.escape(a) for a in sorted(tier0_accounts))
         tier0_text = (
             f"<strong>Domain Takeover:</strong> Tier-0 account{'s' if len(tier0_accounts) != 1 else ''}"
@@ -2325,7 +2313,7 @@ def _generate_attack_path_summary(
     priv_only_accounts: set[str] = set()
     for _severity, row, kind in findings:
         task_type = str(_get_row_value(row, "type", "")).upper()
-        if task_type in ("TIER-0", "PRIV"):
+        if task_type in ("TIER-0", "PRIV") and _has_stored_credentials(row):
             account = _normalize_account_display(_get_finding_account(row, kind))
             host = str(_get_row_value(row, "host", "Unknown"))
             privileged_account_hosts.setdefault(account, set()).add(host)
@@ -2382,7 +2370,6 @@ def _generate_attack_path_summary(
 
 def _generate_credential_summary(
     findings: list[tuple[SeverityScore, Any, str]],
-    service_rows: list[Any] | None = None,
 ) -> str:
     """Generate a table of all extracted credentials (passwords and hashes)."""
     severity_order = {"CRITICAL": 5, "HIGH": 4, "MEDIUM": 3, "LOW": 2, "INFO": 1}
@@ -2522,8 +2509,8 @@ def generate_html_report(
     header = _generate_header(stats, scan_time)
     disclaimer = _generate_disclaimer()
     executive_summary = _generate_executive_summary(stats)
-    attack_path_summary = _generate_attack_path_summary(stats, findings, service_rows)
-    credential_summary = _generate_credential_summary(findings, service_rows)
+    attack_path_summary = _generate_attack_path_summary(stats, findings)
+    credential_summary = _generate_credential_summary(findings)
     classification_reference = _generate_classification_reference()
     unified_findings = _generate_unified_findings(findings)
     failures = _generate_failures(stats)

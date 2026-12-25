@@ -17,6 +17,81 @@ from ..utils.logging import good, info, warn
 from .helpers import sort_tasks_by_priority
 
 
+def _looks_like_task_xml(file_path: str) -> bool:
+    """Return True when the file header looks like a Windows scheduled task XML."""
+    try:
+        with open(file_path, "rb") as f:
+            header = f.read(200)
+    except OSError:
+        return False
+
+    if b"<?xml" in header or b"<Task" in header:
+        return True
+    if header.startswith(b"\xff\xfe") and (
+        b"<\x00T\x00a\x00s\x00k" in header or b"<\x00?\x00x\x00m\x00l" in header
+    ):
+        return True
+    return b"<\x00T\x00a\x00s\x00k" in header or b"\x00<\x00T\x00a\x00s\x00k" in header
+
+
+def _has_direct_task_xml(directory: str) -> bool:
+    """Return True when a directory directly contains a task XML file."""
+    try:
+        with os.scandir(directory) as entries:
+            for entry in entries:
+                if entry.is_file() and not entry.name.startswith(".") and _looks_like_task_xml(entry.path):
+                    return True
+    except OSError:
+        return False
+    return False
+
+
+def _find_task_root(host_dir: str) -> str | None:
+    """Locate the scheduled-task directory inside a host directory, if any."""
+    candidates = [
+        os.path.join(host_dir, "tasks", "Windows", "System32", "Tasks"),
+        os.path.join(host_dir, "Windows", "System32", "Tasks"),
+        os.path.join(host_dir, "tasks"),
+    ]
+    for candidate in candidates:
+        if os.path.isdir(candidate):
+            return candidate
+    return None
+
+
+def _collect_task_files(host_dir: str) -> list[tuple[str, str]]:
+    """Collect (relative_path, file_path) pairs for task files only."""
+    task_root = _find_task_root(host_dir)
+    if task_root is not None:
+        files: list[tuple[str, str]] = []
+        for root, dirs, names in os.walk(task_root):
+            dirs[:] = sorted(d for d in dirs if not d.startswith("."))
+            for name in sorted(names):
+                if name.startswith("."):
+                    continue
+                file_path = os.path.join(root, name)
+                if not _looks_like_task_xml(file_path):
+                    continue
+                rel_path = os.path.relpath(file_path, host_dir).replace(os.sep, "\\")
+                files.append((rel_path, file_path))
+        return files
+
+    # Flat host XML directory: only direct task XML files, never subdirectories
+    # such as masterkeys/ or credentials/.
+    files = []
+    try:
+        with os.scandir(host_dir) as entries:
+            for entry in sorted(entries, key=lambda e: e.name):
+                if not entry.is_file() or entry.name.startswith("."):
+                    continue
+                if not _looks_like_task_xml(entry.path):
+                    continue
+                files.append((entry.name, entry.path))
+    except OSError:
+        return []
+    return files
+
+
 def process_offline_directory(
     offline_dir: str,
     hv: HighValueLoader | None,
@@ -28,6 +103,7 @@ def process_offline_directory(
     dpapi_key: str | None = None,
     concise: bool = False,
     match_bare_runas: bool = False,
+    hostname: str | None = None,
 ) -> list[str]:
     """
     Process previously collected XML files from a directory structure.
@@ -55,24 +131,38 @@ def process_offline_directory(
     """
     out_lines: list[str] = []
 
+    offline_dir = os.path.normpath(offline_dir)
     if not os.path.exists(offline_dir) or not os.path.isdir(offline_dir):
         warn(f"Offline directory does not exist or is not a directory: {offline_dir}")
         return out_lines
 
-    # Check if offline_dir itself is a dpapi_loot structure (for direct decryption)
-    has_masterkeys = os.path.exists(os.path.join(offline_dir, "masterkeys"))
-    has_credentials = os.path.exists(os.path.join(offline_dir, "credentials"))
-    has_tasks_dir = os.path.exists(os.path.join(offline_dir, "Windows", "System32", "Tasks"))
+    # Check if offline_dir itself is a single-host structure:
+    # - dpapi_loot (masterkeys/credentials directly, or a dpapi_loot/ subdirectory)
+    # - live --backup layout (<host>/tasks/[...])
+    # - disk extraction layout (<host>/Windows/System32/Tasks)
+    # - flat directory of task XML files
+    has_masterkeys = os.path.isdir(os.path.join(offline_dir, "masterkeys"))
+    has_credentials = os.path.isdir(os.path.join(offline_dir, "credentials"))
+    has_tasks_dir = os.path.isdir(os.path.join(offline_dir, "Windows", "System32", "Tasks"))
+    has_tasks_subdir = os.path.isdir(os.path.join(offline_dir, "tasks"))
+    has_dpapi_loot = os.path.isdir(os.path.join(offline_dir, "dpapi_loot"))
+    has_flat_task_xml = _has_direct_task_xml(offline_dir)
 
-    # If this looks like a single-host dpapi_loot structure, process it directly
+    # If this looks like a single-host structure, process it directly
     # This handles both: with DPAPI key (decrypt creds) and without (just process tasks)
-    if has_masterkeys or has_tasks_dir:
-        # This is a direct dpapi_loot directory for a single host
-        hostname = os.path.basename(offline_dir)
+    if (
+        has_masterkeys
+        or has_credentials
+        or has_tasks_dir
+        or has_tasks_subdir
+        or has_dpapi_loot
+        or has_flat_task_xml
+    ):
+        hostname = hostname or os.path.basename(os.path.abspath(offline_dir)) or "UNKNOWN"
         info(f"Detected single-host backup structure for {hostname}")
 
         decrypted_creds: list[Any] = []
-        if has_masterkeys and has_credentials and dpapi_key:
+        if dpapi_key and ((has_masterkeys and has_credentials) or has_dpapi_loot):
             dpapi_lines, decrypted_creds = _process_offline_dpapi_decryption(hostname, offline_dir, dpapi_key, debug)
             out_lines.extend(dpapi_lines)
 
@@ -255,21 +345,7 @@ def _process_offline_host(
     from .online import _match_decrypted_password
 
     out_lines: list[str] = []
-    xml_files = []
-
-    # Walk the host directory to find all XML files
-    for root, _, files in os.walk(host_dir):
-        for file in files:
-            # Skip system files that start with dot
-            if file.startswith("."):
-                continue
-
-            file_path = os.path.join(root, file)
-            # Convert absolute path back to relative path from host directory
-            rel_path = os.path.relpath(file_path, host_dir)
-            # Convert to Windows-style path for consistency with online mode
-            rel_path = rel_path.replace(os.sep, "\\")
-            xml_files.append((rel_path, file_path))
+    xml_files = _collect_task_files(host_dir)
 
     if not xml_files:
         warn(f"{hostname}: No XML files found in offline directory")
@@ -302,16 +378,6 @@ def _process_offline_host(
 
         # For offline processing, target_ip is not applicable (already offline)
         row = TaskRow.from_meta(hostname, rel_path, meta, target_ip=None)
-
-        # Determine if the task stores credentials or runs with token/S4U (no saved credentials)
-        logon_type = (meta.get("logon_type") or "").strip()
-        no_saved_creds = (not logon_type) or logon_type.lower() in (
-            "interactivetoken",
-            "s4u",
-            "interactivetokenorpassword",
-        )
-        if no_saved_creds:
-            row.credentials_hint = "no_saved_credentials"
 
         # Use shared classification logic
         # Note: pwd_cache is None for offline mode since we can't query LDAP
@@ -366,6 +432,7 @@ def _process_offline_host(
                     ldap_user=None,
                     ldap_password=None,
                     meta=meta,
+                    decrypted_creds=decrypted_creds,
                     concise=concise,
                     cache_manager=cache,
                 )
@@ -391,6 +458,7 @@ def _process_offline_host(
                     ldap_user=None,
                     ldap_password=None,
                     meta=meta,
+                    decrypted_creds=decrypted_creds,
                     concise=concise,
                     cache_manager=cache,
                 )

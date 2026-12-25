@@ -10,7 +10,6 @@ from taskhound.resolver import (
     TIER0_BUILTIN_SIDS,
     TIER0_GROUP_RIDS,
     Tier0Cache,
-    check_tier0_membership,
     fetch_tier0_members,
 )
 
@@ -59,102 +58,6 @@ class TestTier0Constants:
     def test_tier0_builtin_sids_has_backup_operators(self):
         """Backup Operators should be in TIER0_BUILTIN_SIDS."""
         assert "S-1-5-32-551" in TIER0_BUILTIN_SIDS
-
-
-class TestCheckTier0Membership:
-    """Tests for check_tier0_membership function (cache lookup)."""
-
-    def test_returns_false_for_empty_username(self):
-        """Should return False for empty username."""
-        cache: Tier0Cache = {"admin": (True, ["Domain Admins"])}
-
-        is_tier0, groups = check_tier0_membership("", cache)
-
-        assert is_tier0 is False
-        assert groups == []
-
-    def test_returns_false_for_none_username(self):
-        """Should return False for None username."""
-        cache: Tier0Cache = {"admin": (True, ["Domain Admins"])}
-
-        is_tier0, groups = check_tier0_membership(None, cache)
-
-        assert is_tier0 is False
-        assert groups == []
-
-    def test_returns_false_for_empty_cache(self):
-        """Should return False for empty cache."""
-        is_tier0, groups = check_tier0_membership("admin", {})
-
-        assert is_tier0 is False
-        assert groups == []
-
-    def test_returns_false_for_none_cache(self):
-        """Should return False for None cache."""
-        is_tier0, groups = check_tier0_membership("admin", None)
-
-        assert is_tier0 is False
-        assert groups == []
-
-    def test_finds_tier0_user_in_cache(self):
-        """Should find Tier-0 user in cache."""
-        cache: Tier0Cache = {
-            "admin": (True, ["Domain Admins", "Schema Admins"]),
-            "user1": (True, ["Administrators"]),
-        }
-
-        is_tier0, groups = check_tier0_membership("admin", cache)
-
-        assert is_tier0 is True
-        assert "Domain Admins" in groups
-        assert "Schema Admins" in groups
-
-    def test_handles_domain_prefix(self):
-        """Should strip domain prefix from username."""
-        cache: Tier0Cache = {"admin": (True, ["Domain Admins"])}
-
-        is_tier0, groups = check_tier0_membership("DOMAIN\\admin", cache)
-
-        assert is_tier0 is True
-        assert groups == ["Domain Admins"]
-
-    def test_handles_upn_format(self):
-        """Should strip UPN suffix from username."""
-        cache: Tier0Cache = {"admin": (True, ["Enterprise Admins"])}
-
-        is_tier0, groups = check_tier0_membership("admin@domain.local", cache)
-
-        assert is_tier0 is True
-        assert groups == ["Enterprise Admins"]
-
-    def test_case_insensitive_lookup(self):
-        """Should do case-insensitive lookup."""
-        cache: Tier0Cache = {"admin": (True, ["Domain Admins"])}
-
-        is_tier0, groups = check_tier0_membership("ADMIN", cache)
-
-        assert is_tier0 is True
-
-    def test_skips_system_accounts(self):
-        """Should skip well-known system accounts."""
-        cache: Tier0Cache = {
-            "system": (True, ["Administrators"]),
-            "local service": (True, ["Administrators"]),
-            "network service": (True, ["Administrators"]),
-        }
-
-        assert check_tier0_membership("SYSTEM", cache) == (False, [])
-        assert check_tier0_membership("Local Service", cache) == (False, [])
-        assert check_tier0_membership("Network Service", cache) == (False, [])
-
-    def test_returns_false_for_non_tier0_user(self):
-        """Should return False for user not in cache."""
-        cache: Tier0Cache = {"admin": (True, ["Domain Admins"])}
-
-        is_tier0, groups = check_tier0_membership("regularuser", cache)
-
-        assert is_tier0 is False
-        assert groups == []
 
 
 class TestFetchTier0Members:

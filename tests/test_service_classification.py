@@ -1,5 +1,7 @@
 # Tests for service classification and shared privilege detection.
 
+import json
+from datetime import UTC, datetime
 from unittest.mock import MagicMock
 
 from taskhound.classification import (
@@ -108,7 +110,7 @@ class TestClassifyService:
         hv.check_tier0.return_value = (True, ["Domain Admins"])
         hv.check_highvalue.return_value = False
         hv.is_account_enabled.return_value = True
-        hv.analyze_password_age.return_value = ("UNKNOWN", "")
+        hv.analyze_password_age_now.return_value = ("UNKNOWN", "")
 
         row = self._make_row("CORP\\admin")
         result = classify_service(row, "CORP\\admin", hv=hv)
@@ -123,7 +125,7 @@ class TestClassifyService:
         hv.check_tier0.return_value = (False, [])
         hv.check_highvalue.return_value = True
         hv.is_account_enabled.return_value = True
-        hv.analyze_password_age.return_value = ("UNKNOWN", "")
+        hv.analyze_password_age_now.return_value = ("UNKNOWN", "")
 
         row = self._make_row("CORP\\hvuser")
         result = classify_service(row, "CORP\\hvuser", hv=hv)
@@ -137,7 +139,7 @@ class TestClassifyService:
         hv.check_tier0.return_value = (False, [])
         hv.check_highvalue.return_value = False
         hv.is_account_enabled.return_value = True
-        hv.analyze_password_age.return_value = ("UNKNOWN", "")
+        hv.analyze_password_age_now.return_value = ("UNKNOWN", "")
 
         row = self._make_row("CORP\\normaluser")
         result = classify_service(row, "CORP\\normaluser", hv=hv)
@@ -150,7 +152,7 @@ class TestClassifyService:
         hv.loaded = True
         hv.check_tier0.return_value = (True, ["Domain Admins"])
         hv.is_account_enabled.return_value = False
-        hv.analyze_password_age.return_value = ("UNKNOWN", "")
+        hv.analyze_password_age_now.return_value = ("UNKNOWN", "")
 
         row = self._make_row("CORP\\old_admin")
         classify_service(row, "CORP\\old_admin", hv=hv)
@@ -163,7 +165,7 @@ class TestClassifyService:
         hv.loaded = True
         hv.check_tier0.return_value = (True, ["Domain Admins"])
         hv.is_account_enabled.return_value = True
-        hv.analyze_password_age.return_value = ("UNKNOWN", "")
+        hv.analyze_password_age_now.return_value = ("UNKNOWN", "")
 
         row = self._make_row("CORP\\gmsa$", is_gmsa=True)
         classify_service(row, "CORP\\gmsa$", hv=hv)
@@ -184,7 +186,7 @@ class TestClassifyService:
         hv.check_tier0.return_value = (False, [])
         hv.check_highvalue.return_value = False
         hv.is_account_enabled.return_value = False
-        hv.analyze_password_age.return_value = ("UNKNOWN", "")
+        hv.analyze_password_age_now.return_value = ("UNKNOWN", "")
 
         row = self._make_row("CORP\\oldsvc")
         classify_service(row, "CORP\\oldsvc", hv=hv)
@@ -249,3 +251,83 @@ class TestServiceIdentityResolution:
         tier0_cache = {"cloud": (True, ["Domain Admins"])}
         result = _classify_by_privilege("cloud", hv=None, tier0_cache=tier0_cache)
         assert result is None  # Bare names are ambiguous, should not match
+
+
+class TestServicePasswordAnalysisRealLoader:
+    """Real HighValueLoader regressions for service status/password analysis (P1-1)."""
+
+    TIER0_GROUP_SID = "S-1-5-21-1234-5678-9012-512"
+
+    def _real_hv(self, tmp_path):
+        from taskhound.parsers.highvalue import HighValueLoader
+
+        data = [
+            {
+                "SamAccountName": "admin",
+                "sid": "S-1-5-21-1234-5678-9012-500",
+                "groups": [self.TIER0_GROUP_SID],
+                "group_names": ["Domain Admins"],
+                "enabled": False,
+                # 2025-01-01T00:00:00Z
+                "pwdlastset": 1735689600.0,
+            },
+            {
+                "SamAccountName": "svcuser",
+                "sid": "S-1-5-21-1234-5678-9012-1001",
+                "groups": [],
+                "group_names": [],
+                # 2025-01-01T00:00:00Z
+                "pwdlastset": 1735689600.0,
+            },
+        ]
+        path = tmp_path / "hv.json"
+        path.write_text(json.dumps(data), encoding="utf-8")
+        loader = HighValueLoader(str(path))
+        assert loader.load() is True
+        return loader
+
+    def _row(self, account):
+        return ServiceRow(host="dc01.corp.local", service_name="TestSvc", start_name=account)
+
+    def test_upn_service_disabled_and_password_analysis(self, tmp_path):
+        hv = self._real_hv(tmp_path)
+        row = self._row("admin@corp.local")
+
+        result = classify_service(row, "admin@corp.local", hv=hv)
+
+        assert result.task_type == "TIER-0"
+        assert row.type == "TIER-0"
+        assert row.is_disabled_account is True
+        assert "[ACCOUNT DISABLED]" in (row.reason or "")
+        assert row.password_analysis is not None
+        assert "password last set 2025-01-01" in row.password_analysis
+
+    def test_service_pwd_cache_analysis_without_bloodhound(self):
+        pwd_cache = {"svcuser": datetime(2025, 1, 1, tzinfo=UTC)}
+        row = self._row("CORP\\svcuser")
+
+        result = classify_service(row, "CORP\\svcuser", hv=None, pwd_cache=pwd_cache)
+
+        assert result.task_type == "SERVICE"
+        assert row.password_analysis is not None
+        assert row.password_analysis.startswith("OLD:")
+        assert "password last set 2025-01-01" in row.password_analysis
+        assert result.password_analysis == row.password_analysis
+
+    def test_sid_resolved_account_pwd_cache_lookup(self):
+        from taskhound.classification import _get_password_analysis_from_cache
+
+        pwd_cache = {"svcuser": datetime(2025, 1, 1, tzinfo=UTC)}
+        result = _get_password_analysis_from_cache(
+            "S-1-5-21-1234-5678-9012-1107",
+            pwd_cache,
+            hv=None,
+            resolved_account="CORP\\svcuser",
+        )
+        assert result is not None
+        assert result.startswith("OLD:")
+        assert "password last set 2025-01-01" in result
+
+    def test_local_qualifier_not_marked_disabled(self, tmp_path):
+        hv = self._real_hv(tmp_path)
+        assert _check_account_disabled(hv, ".\\admin") is False

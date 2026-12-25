@@ -132,13 +132,20 @@ class TaskRow:
         Returns:
             TaskRow instance with fields populated from metadata
         """
-        # Determine credentials hint based on logon type
+        # Determine credentials hint based on logon type.
+        # Password logons store credentials; token/S4U logons and tasks with no
+        # declared logon type have no saved credentials (shared by online/offline).
         logon_type_raw = meta.get("logon_type")
         logon_type = logon_type_raw.strip().lower() if logon_type_raw else ""
 
         if logon_type == "password":
             credentials_hint = "stored_credentials"
-        elif logon_type in ("interactive", "interactivetoken", "s4u"):
+        elif not logon_type or logon_type in (
+            "interactive",
+            "interactivetoken",
+            "interactivetokenorpassword",
+            "s4u",
+        ):
             credentials_hint = "no_saved_credentials"
         else:
             credentials_hint = None

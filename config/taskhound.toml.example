@@ -1,9 +1,11 @@
 # TaskHound Configuration File
 #
 # This file allows you to define default values for TaskHound CLI arguments.
-# Place this file at ~/.config/taskhound/taskhound.toml or in your current working directory.
+# Lookup order (first existing file wins, files are not merged):
+#   1. ./taskhound.toml   2. ./config/taskhound.toml   3. ~/.config/taskhound/taskhound.toml
 #
-# Priority: CLI Args > Env Vars > Local Config > User Config > Defaults
+# Priority: CLI Args > Config File > Defaults
+# Values are taken literally (no ${ENV_VAR} expansion, no env-var override layer).
 
 [authentication]
 # Default credentials
@@ -21,7 +23,7 @@
 # nameserver = "10.0.0.53"  # DNS server for lookups (defaults to dc_ip or system DNS)
 # target = "10.0.0.1"
 # targets_file = "targets.txt"
-# timeout = 60
+# timeout = 60  # Connection timeout in seconds (default: 5)
 # threads = 10  # Parallel workers for multi-target scans (default: 10)
 # rate_limit = 5.0  # Max targets per second (default: unlimited)
 # jitter = 5.0  # Random delay (0-N seconds) between hosts (OPSEC, sequential only)
@@ -61,7 +63,7 @@
 [cache]
 # Caching options for SID resolution, BloodHound queries, and LAPS credentials
 # ttl = 86400  # 24 hours in seconds (applies to all cached data)
-# file = "~/.taskhound/cache.db"  # SQLite cache file location
+# file = "/absolute/path/to/cache.db"  # SQLite cache path (~ is not expanded; default: ~/.taskhound/cache.db)
 # Disable caching with --disable cache (or [opsec] disable = ["cache"]).
 
 [laps]
@@ -76,9 +78,9 @@ live = false
 connector = "http://127.0.0.1:8080"
 # username = "admin"
 # password = "password"
-# api_key = "key_id"
-# api_key_id = "key_secret"
-timeout = 120
+# api_key = "your-api-key-secret"
+# api_key_id = "your-key-id"
+timeout = 120  # HTTP request timeout in seconds (default: 120)
 # save_file = "bh_queries.json"
 
 [bloodhound.opengraph]
@@ -100,7 +102,7 @@ timeout = 120
 
 [dpapi]
 # DPAPI credential decryption settings
-# loot = false  # Enable automatic download and decryption of ALL Task Scheduler credential blobs
+# loot = false  # true = full looting (DPAPI blobs + LSA secrets); false = --loot off
 # key = "0x51e43225e5b43b25d3768a2ae7f99934cb35d3ea"  # DPAPI_SYSTEM userkey from LSA secrets
 
 [output]
@@ -119,7 +121,7 @@ timeout = 120
 #   ├── json/            # JSON output (if 'json' in formats)
 #   │   └── taskhound_results.json
 #   ├── csv/             # CSV output (if 'csv' in formats)
-#   │   └── taskhound_results.csv
+#   │   └── taskhound_tasks.csv
 #   ├── html/            # HTML report (if 'html' in formats)
 #   │   └── taskhound_report.html
 #   └── raw_backups/     # Raw XML backups (unless --disable backup)

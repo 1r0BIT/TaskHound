@@ -194,13 +194,18 @@ class TestTaskRowFromMeta:
     def test_from_meta_no_logon_type(self):
         meta = {"runas": "user"}
         row = TaskRow.from_meta("host", "path", meta)
-        assert row.credentials_hint is None
+        assert row.credentials_hint == "no_saved_credentials"
+
+    def test_from_meta_interactivetokenorpassword_logon_type(self):
+        meta = {"logon_type": "InteractiveTokenOrPassword"}
+        row = TaskRow.from_meta("host", "path", meta)
+        assert row.credentials_hint == "no_saved_credentials"
 
     def test_from_meta_empty_meta(self):
         row = TaskRow.from_meta("host", "path", {})
         assert row.runas is None
         assert row.command is None
-        assert row.credentials_hint is None
+        assert row.credentials_hint == "no_saved_credentials"
 
     def test_from_meta_logon_type_with_whitespace(self):
         meta = {"logon_type": "  Password  "}

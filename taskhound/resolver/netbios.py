@@ -21,6 +21,7 @@ def set_netbios_ldap_credentials(
     password: str | None = None,
     hashes: str | None = None,
     kerberos: bool = False,
+    aes_key: str | None = None,
 ) -> None:
     """
     Store LDAP credentials for lazy NETBIOS resolution.
@@ -35,6 +36,7 @@ def set_netbios_ldap_credentials(
         password: LDAP password
         hashes: NTLM hashes
         kerberos: Use Kerberos auth
+        aes_key: AES key for Kerberos authentication (128 or 256 bit)
     """
     global _netbios_cache_ldap_creds
     _netbios_cache_ldap_creds = {
@@ -44,43 +46,8 @@ def set_netbios_ldap_credentials(
         "password": password,
         "hashes": hashes,
         "kerberos": kerberos,
+        "aes_key": aes_key,
     }
-
-
-def resolve_netbios_to_fqdn(netbios_name: str) -> str | None:
-    """
-    Resolve a NETBIOS domain name to its FQDN.
-
-    Uses lazy loading: first lookup triggers LDAP query for all NETBIOS mappings
-    from both crossRef (own forest) and trustedDomain (external trusts) objects.
-
-    Args:
-        netbios_name: NETBIOS domain name (e.g., "YOURCOMPANY", "TRUSTEDDOM")
-
-    Returns:
-        FQDN (e.g., "corp.example.com") or None if not found
-    """
-    global _netbios_to_fqdn_cache, _netbios_cache_loaded
-
-    netbios_upper = netbios_name.upper()
-
-    # Check cache first
-    if netbios_upper in _netbios_to_fqdn_cache:
-        return _netbios_to_fqdn_cache[netbios_upper]
-
-    # If cache already loaded and not found, return None
-    if _netbios_cache_loaded:
-        return None
-
-    # Lazy load: query LDAP for all NETBIOS mappings
-    if _netbios_cache_ldap_creds:
-        _load_netbios_cache_from_ldap()
-        # Check again after loading
-        return _netbios_to_fqdn_cache.get(netbios_upper)
-
-    # No credentials stored - can't query LDAP
-    debug("NETBIOS resolution unavailable - no LDAP credentials stored")
-    return None
 
 
 def get_netbios_cache() -> dict[str, str]:
@@ -99,23 +66,6 @@ def get_netbios_cache() -> dict[str, str]:
         _load_netbios_cache_from_ldap()
 
     return _netbios_to_fqdn_cache.copy()
-
-
-def normalize_netbios_domain_to_fqdn(domain_prefix: str) -> str:
-    """
-    Normalize a NETBIOS domain prefix to FQDN if possible.
-
-    Useful for normalizing LSARPC output like "TRUSTEDDOM\\User" to
-    "TRUSTEDDOM.LOCAL\\User" in the final display.
-
-    Args:
-        domain_prefix: NETBIOS domain name (e.g., "YOURCOMPANY")
-
-    Returns:
-        FQDN if mapping found, otherwise returns original input
-    """
-    fqdn = resolve_netbios_to_fqdn(domain_prefix)
-    return fqdn if fqdn else domain_prefix
 
 
 def _load_netbios_cache_from_ldap() -> None:
@@ -143,6 +93,7 @@ def _load_netbios_cache_from_ldap() -> None:
     password = creds["password"]
     hashes = creds["hashes"]
     kerberos = creds["kerberos"]
+    aes_key = creds.get("aes_key")
 
     if not domain or len(domain) < 3 or "." not in domain:
         debug("NETBIOS cache: Invalid domain, skipping LDAP query")
@@ -162,6 +113,8 @@ def _load_netbios_cache_from_ldap() -> None:
             password=password,
             hashes=hashes,
             kerberos=kerberos,
+            aes_key=aes_key,
+            use_cache=True,
         )
 
         base_dn = domain_to_base_dn(domain)
@@ -197,6 +150,8 @@ def _load_netbios_cache_from_ldap() -> None:
 
         except Exception as e:
             debug(f"NETBIOS cache: crossRef query failed: {e}")
+            from ..utils.ldap import invalidate_ldap_connections
+            invalidate_ldap_connections("ldap")
 
         # Query 2: trustedDomain objects (external trusts)
         system_dn = f"CN=System,{base_dn}"
@@ -229,8 +184,8 @@ def _load_netbios_cache_from_ldap() -> None:
 
         except Exception as e:
             debug(f"NETBIOS cache: trustedDomain query failed: {e}")
-
-        conn.close()
+            from ..utils.ldap import invalidate_ldap_connections
+            invalidate_ldap_connections("ldap")
 
         if _netbios_to_fqdn_cache:
             debug(f"NETBIOS cache: Loaded {len(_netbios_to_fqdn_cache)} mappings from LDAP")
@@ -239,13 +194,3 @@ def _load_netbios_cache_from_ldap() -> None:
 
     except Exception as e:
         debug(f"NETBIOS cache: Unexpected error: {e}")
-
-
-def reset_cache() -> None:
-    """
-    Reset the NETBIOS cache state (useful for testing).
-    """
-    global _netbios_to_fqdn_cache, _netbios_cache_loaded, _netbios_cache_ldap_creds
-    _netbios_to_fqdn_cache = {}
-    _netbios_cache_loaded = False
-    _netbios_cache_ldap_creds = None

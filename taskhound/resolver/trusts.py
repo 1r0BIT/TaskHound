@@ -11,16 +11,9 @@ from ..utils.helpers import domain_to_base_dn
 from ..utils.logging import debug, info
 from .constants import WELL_KNOWN_LOCAL_RIDS, binary_to_sid, get_domain_sid_prefix
 
-# Trust attribute flags from Active Directory
+# Trust attribute flag from Active Directory
 # Reference: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-adts/e9a2d23c-c31e-4a6f-88a0-6646c877eb42
-TRUST_ATTRIBUTE_NON_TRANSITIVE = 0x1
-TRUST_ATTRIBUTE_UPLEVEL_ONLY = 0x2
-TRUST_ATTRIBUTE_QUARANTINED_DOMAIN = 0x4  # SID filtering enabled
-TRUST_ATTRIBUTE_FOREST_TRANSITIVE = 0x8  # Cross-forest trust
-TRUST_ATTRIBUTE_CROSS_ORGANIZATION = 0x10
 TRUST_ATTRIBUTE_WITHIN_FOREST = 0x20  # Intra-forest trust (parent-child, tree-root)
-TRUST_ATTRIBUTE_TREAT_AS_EXTERNAL = 0x40
-TRUST_ATTRIBUTE_USES_RC4_ENCRYPTION = 0x80
 
 
 @dataclass
@@ -232,6 +225,7 @@ def fetch_known_domain_sids_via_ldap(
     password: str | None = None,
     hashes: str | None = None,
     kerberos: bool = False,
+    aes_key: str | None = None,
 ) -> dict[str, TrustInfo]:
     """
     Fetch known domain SID prefixes from LDAP (own domain + trusts).
@@ -246,6 +240,7 @@ def fetch_known_domain_sids_via_ldap(
         password: LDAP authentication password
         hashes: NTLM hashes for pass-the-hash
         kerberos: Use Kerberos authentication
+        aes_key: AES key for Kerberos authentication (128 or 256 bit)
 
     Returns:
         Dict mapping domain SID prefix -> TrustInfo (with FQDN and trust type)
@@ -257,12 +252,12 @@ def fetch_known_domain_sids_via_ldap(
         debug(f"Invalid domain '{domain}' for LDAP domain SID query")
         return result
 
-    if not username or not (password or hashes or kerberos):
+    if not username or not (password or hashes or kerberos or aes_key):
         debug("No valid credentials for LDAP domain SID query")
         return result
 
     try:
-        from ..utils.ldap import get_ldap_connection
+        from ..utils.ldap import get_ldap_connection, invalidate_ldap_connections
 
         conn = get_ldap_connection(
             dc_ip=dc_ip,
@@ -271,6 +266,8 @@ def fetch_known_domain_sids_via_ldap(
             password=password,
             hashes=hashes,
             kerberos=kerberos,
+            aes_key=aes_key,
+            use_cache=True,
         )
 
         base_dn = domain_to_base_dn(domain)
@@ -304,6 +301,7 @@ def fetch_known_domain_sids_via_ldap(
                                     debug(f"Own domain SID: {sid_str} -> {domain} (intra-forest)")
         except Exception as e:
             debug(f"Error querying own domain SID: {e}")
+            invalidate_ldap_connections("ldap")
 
         # Query 2: Get trusted domain SIDs with trustAttributes
         trust_filter = "(objectClass=trustedDomain)"
@@ -349,6 +347,7 @@ def fetch_known_domain_sids_via_ldap(
 
         except Exception as e:
             debug(f"Error querying trust SIDs: {e}")
+            invalidate_ldap_connections("ldap")
 
         if result:
             intra_count = sum(1 for t in result.values() if t.is_intra_forest)
@@ -359,9 +358,3 @@ def fetch_known_domain_sids_via_ldap(
         debug(f"Error fetching domain SIDs via LDAP: {e}")
 
     return result
-
-
-def reset_external_trust_cache() -> None:
-    """Reset the external trust tracking set (for testing)."""
-    global _external_trust_prefixes
-    _external_trust_prefixes = set()

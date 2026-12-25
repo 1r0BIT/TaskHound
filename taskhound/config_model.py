@@ -24,7 +24,7 @@ class BloodHoundConfig:
     bh_password: str | None = None
     bh_api_key: str | None = None  # API key for BHCE HMAC authentication
     bh_api_key_id: str | None = None  # API key ID for BHCE HMAC authentication
-    bh_type: str | None = None  # always 'bhce' (legacy backend removed)
+    bh_timeout: int | None = None  # HTTP timeout in seconds (None uses component defaults)
 
     @classmethod
     def from_args_and_config(cls, args):
@@ -52,11 +52,8 @@ class BloodHoundConfig:
             bh_password=args.bh_password,
             bh_api_key=args.bh_api_key,
             bh_api_key_id=args.bh_api_key_id,
+            bh_timeout=getattr(args, "bh_timeout", None),
         )
-
-        # Only BHCE is supported (the legacy Neo4j backend was removed)
-        if not config.bh_type:
-            config.bh_type = "bhce"
 
         return config
 

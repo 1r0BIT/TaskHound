@@ -9,51 +9,6 @@ from ...utils.helpers import domain_to_base_dn
 from ...utils.logging import debug, info, warn
 from ..constants import sid_to_binary
 
-# Module-level cache for discovered GC server
-_discovered_gc_server: str | None = None
-_gc_discovery_attempted: bool = False
-
-
-def get_discovered_gc_server(domain: str) -> str | None:
-    """
-    Get a Global Catalog server for the domain, discovering via DNS if needed.
-
-    Results are cached module-wide to avoid repeated DNS lookups.
-    Call this during warmup/init or on first GC lookup attempt.
-
-    Args:
-        domain: Forest root domain name (e.g., "corp.local")
-
-    Returns:
-        GC server hostname/IP if discovered, None otherwise
-    """
-    global _discovered_gc_server, _gc_discovery_attempted
-
-    # Return cached result if we've already attempted discovery
-    if _gc_discovery_attempted:
-        return _discovered_gc_server
-
-    _gc_discovery_attempted = True
-
-    if not domain or len(domain) < 3 or "." not in domain:
-        debug(f"Invalid domain '{domain}' for GC discovery")
-        return None
-
-    try:
-        from ...utils.dns import discover_global_catalog_servers
-
-        gc_servers = discover_global_catalog_servers(domain)
-        if gc_servers:
-            _discovered_gc_server = gc_servers[0]  # Use first (highest priority)
-            debug(f"Cached discovered GC server: {_discovered_gc_server}")
-            return _discovered_gc_server
-        else:
-            debug(f"No GC servers discovered via DNS for domain {domain}")
-    except Exception as e:
-        debug(f"GC discovery failed: {e}")
-
-    return None
-
 
 def resolve_sid_via_global_catalog(
     sid: str,
@@ -89,12 +44,16 @@ def resolve_sid_via_global_catalog(
     Returns:
         The resolved username (sAMAccountName), None if resolution fails
     """
-    from ...utils.ldap import LDAPConnectionError, get_global_catalog_connection
+    from ...utils.ldap import (
+        LDAPConnectionError,
+        get_global_catalog_connection,
+        invalidate_ldap_connections,
+    )
 
     try:
         debug(f"Attempting Global Catalog resolution for foreign SID: {sid}")
 
-        if not username or not (password or hashes or kerberos):
+        if not username or not (password or hashes or kerberos or aes_key):
             debug("No valid credentials provided for GC SID resolution")
             return None
 
@@ -120,6 +79,7 @@ def resolve_sid_via_global_catalog(
                 aes_key=aes_key,
                 nameserver=nameserver,
                 use_tcp=use_tcp,
+                use_cache=True,
             )
         except LDAPConnectionError as e:
             debug(f"Failed to connect to Global Catalog: {e}")
@@ -175,6 +135,7 @@ def resolve_sid_via_global_catalog(
 
         except Exception as e:
             warn(f"GC search error during SID resolution: {e}")
+            invalidate_ldap_connections("gc")
             return None
 
         return None

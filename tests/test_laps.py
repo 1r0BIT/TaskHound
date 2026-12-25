@@ -7,8 +7,10 @@
 #   - Error handling and edge cases
 
 from datetime import UTC, datetime, timedelta
+from unittest.mock import MagicMock, patch
 
 import pytest
+from impacket.ldap import ldapasn1
 
 from taskhound.laps import (
     LAPS_ERRORS,
@@ -17,10 +19,12 @@ from taskhound.laps import (
     LAPSFailure,
     LAPSParseError,
     get_laps_credential_for_host,
+    get_laps_passwords,
     parse_ad_timestamp,
-    parse_filetime,
     parse_mslaps_password,
+    query_laps_passwords,
 )
+from taskhound.laps.query import _parse_ldap_entry
 
 
 class TestLAPSCredential:
@@ -250,14 +254,6 @@ class TestTimestampParsing:
 
         # Max int64 also means never
         assert parse_ad_timestamp(9223372036854775807) is None
-
-    def test_parse_filetime_hex(self):
-        """Test parsing Windows FILETIME from hex"""
-        # Example hex FILETIME
-        result = parse_filetime("01D9A2B3C4D5E6F7")
-
-        # Should return a datetime or None, not crash
-        assert result is None or isinstance(result, datetime)
 
 
 class TestGetLAPSCredentialForHost:
@@ -567,3 +563,207 @@ class TestCLIValidation:
         args = parser.parse_args(["--laps", "-u", "user", "-p", "pass", "-d", "domain.local",
                                   "--dc-ip", "10.0.0.1", "-t", "target"])
         assert args.laps is True
+
+
+class TestParseLdapEntry:
+    """Tests for parsing LDAP search result entries into LAPS credentials."""
+
+    @staticmethod
+    def _entry(attributes: list[tuple[str, bytes]]) -> dict:
+        return {
+            "attributes": [
+                {"type": name, "vals": [ldapasn1.AttributeValue(raw)]}
+                for name, raw in attributes
+            ]
+        }
+
+    def test_encrypted_binary_blob_is_passed_as_bytes(self):
+        """msLAPS-EncryptedPassword is binary CMS DER and must not be str()'d."""
+        blob = b"\x30\x82\x01\x00\xff\xfe" + bytes(range(60))
+        entry = self._entry([
+            ("sAMAccountName", b"WS01$"),
+            ("dNSHostName", b"ws01.corp.local"),
+            ("msLAPS-EncryptedPassword", blob),
+        ])
+        ctx = MagicMock()
+        with patch(
+            "taskhound.laps.decryption.decrypt_laps_password",
+            return_value=("P@ssw0rd!", "LocalAdmin"),
+        ) as mock_decrypt:
+            cred = _parse_ldap_entry(entry, None, ctx)
+
+        assert cred is not None
+        assert cred.computer_name == "WS01$"
+        assert cred.dns_hostname == "ws01.corp.local"
+        assert cred.password == "P@ssw0rd!"
+        assert cred.username == "LocalAdmin"
+        assert cred.laps_type == "mslaps-encrypted"
+        assert cred.encrypted is False
+        mock_decrypt.assert_called_once_with(blob, ctx)
+
+    def test_encrypted_binary_blob_without_decrypt_ctx_is_kept(self):
+        """An encrypted-only entry still yields a credential when decryption is off."""
+        blob = b"\x30\x82\x01\x00\xff\xfe" + bytes(range(60))
+        entry = self._entry([
+            ("sAMAccountName", b"WS01$"),
+            ("msLAPS-EncryptedPassword", blob),
+        ])
+
+        cred = _parse_ldap_entry(entry, "CustomAdmin", None)
+
+        assert cred is not None
+        assert cred.computer_name == "WS01$"
+        assert cred.username == "CustomAdmin"
+        assert cred.laps_type == "mslaps-encrypted"
+        assert cred.encrypted is True
+
+    def test_plaintext_mslaps_password_still_parses(self):
+        """Plaintext msLAPS-Password JSON parsing is preserved."""
+        entry = self._entry([
+            ("sAMAccountName", b"WS02$"),
+            ("msLAPS-Password", b'{"n": "LocalAdmin", "p": "PlainP@ss!", "t": "00"}'),
+        ])
+
+        cred = _parse_ldap_entry(entry, None, None)
+
+        assert cred is not None
+        assert cred.password == "PlainP@ss!"
+        assert cred.username == "LocalAdmin"
+        assert cred.laps_type == "mslaps"
+        assert cred.encrypted is False
+
+
+class TestLAPSQueryBehavior:
+    """Regression tests for persistent cache refresh and query parameters."""
+
+    @staticmethod
+    def _cached(password: str, expiration: datetime) -> dict:
+        return {
+            "password": password,
+            "username": "Administrator",
+            "laps_type": "legacy",
+            "computer_name": "WS01$",
+            "dns_hostname": None,
+            "expiration": expiration.isoformat(),
+            "encrypted": False,
+        }
+
+    @staticmethod
+    def _fake_connection():
+        class _FakeConnection:
+            def __init__(self):
+                self.closed = False
+
+            def search(self, **kwargs):
+                return [MagicMock(spec=ldapasn1.SearchResultEntry)]
+
+            def close(self):
+                self.closed = True
+
+        return _FakeConnection()
+
+    @patch("taskhound.laps.query.query_laps_passwords")
+    @patch("taskhound.laps.models.get_cache")
+    def test_partial_persistent_cache_triggers_ad_refresh(self, mock_get_cache, mock_query):
+        """An expired entry alongside a valid one must not suppress an AD query."""
+        now = datetime.now(UTC)
+        persistent = MagicMock()
+        persistent.persistent_enabled = True
+        persistent.get_all.return_value = {
+            "CORP.LOCAL\\WS01": self._cached("valid", now + timedelta(hours=4)),
+            "CORP.LOCAL\\WS02": self._cached("expired", now - timedelta(hours=1)),
+        }
+        mock_get_cache.return_value = persistent
+
+        fresh = LAPSCache(domain="corp.local")
+        fresh.add(LAPSCredential("fresh", "Administrator", "legacy", "WS01$"), persist=False)
+        mock_query.return_value = fresh
+
+        result = get_laps_passwords(
+            dc_ip="10.0.0.1", domain="corp.local", username="u", password="p"
+        )
+
+        mock_query.assert_called_once()
+        assert mock_query.call_args.kwargs["save_to_cache"] is True
+        assert result is fresh
+        persistent.delete.assert_called_once_with("laps", "CORP.LOCAL\\WS02")
+
+    @patch("taskhound.laps.query.query_laps_passwords")
+    @patch("taskhound.laps.models.get_cache")
+    def test_complete_valid_cache_skips_ad_query(self, mock_get_cache, mock_query):
+        """A complete, unexpired persistent cache is returned without an AD query."""
+        persistent = MagicMock()
+        persistent.persistent_enabled = True
+        persistent.get_all.return_value = {
+            "CORP.LOCAL\\WS01": self._cached("valid", datetime.now(UTC) + timedelta(hours=4)),
+        }
+        mock_get_cache.return_value = persistent
+
+        result = get_laps_passwords(
+            dc_ip="10.0.0.1", domain="corp.local", username="u", password="p"
+        )
+
+        mock_query.assert_not_called()
+        assert result.get("WS01").password == "valid"
+
+    @patch("taskhound.laps.query._parse_ldap_entry")
+    @patch("taskhound.laps.query.get_ldap_connection")
+    def test_save_to_cache_false_does_not_persist(self, mock_get_ldap, mock_parse):
+        connection = self._fake_connection()
+        mock_get_ldap.return_value = connection
+        mock_parse.return_value = LAPSCredential("p", "Administrator", "legacy", "WS01$")
+
+        persistent = MagicMock()
+        persistent.persistent_enabled = True
+        with patch("taskhound.laps.models.get_cache", return_value=persistent):
+            query_laps_passwords(
+                dc_ip="10.0.0.1", domain="corp.local", username="u", password="p", save_to_cache=False
+            )
+
+        persistent.set.assert_not_called()
+        assert connection.closed is True
+
+    @patch("taskhound.laps.query._parse_ldap_entry")
+    @patch("taskhound.laps.query.get_ldap_connection")
+    def test_save_to_cache_true_persists(self, mock_get_ldap, mock_parse):
+        mock_get_ldap.return_value = self._fake_connection()
+        mock_parse.return_value = LAPSCredential("p", "Administrator", "legacy", "WS01$")
+
+        persistent = MagicMock()
+        persistent.persistent_enabled = True
+        with patch("taskhound.laps.models.get_cache", return_value=persistent):
+            query_laps_passwords(
+                dc_ip="10.0.0.1", domain="corp.local", username="u", password="p", save_to_cache=True
+            )
+
+        persistent.set.assert_called_once()
+
+    @patch("taskhound.laps.query._parse_ldap_entry")
+    @patch("taskhound.laps.query.get_ldap_connection")
+    def test_query_forwards_aes_key_to_ldap(self, mock_get_ldap, mock_parse):
+        mock_get_ldap.return_value = self._fake_connection()
+        mock_parse.return_value = LAPSCredential("p", "Administrator", "legacy", "WS01$")
+
+        with patch("taskhound.laps.models.get_cache", return_value=None):
+            query_laps_passwords(
+                dc_ip="10.0.0.1",
+                domain="corp.local",
+                username="u",
+                aes_key="ab" * 16,
+            )
+
+        assert mock_get_ldap.call_args.kwargs["aes_key"] == "ab" * 16
+
+    @patch("taskhound.laps.query.query_laps_passwords")
+    def test_get_laps_passwords_forwards_aes_key(self, mock_query):
+        mock_query.return_value = LAPSCache()
+
+        get_laps_passwords(
+            dc_ip="10.0.0.1",
+            domain="corp.local",
+            username="u",
+            use_cache=False,
+            aes_key="cd" * 16,
+        )
+
+        assert mock_query.call_args.kwargs["aes_key"] == "cd" * 16

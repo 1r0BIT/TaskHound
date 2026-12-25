@@ -3,7 +3,8 @@
 # Uses the existing SMB connection to enumerate local user accounts on a target
 # without code execution. Results are cached per-host to avoid repeated RPC calls.
 
-from typing import TYPE_CHECKING
+import contextlib
+from typing import TYPE_CHECKING, Any
 
 from impacket.dcerpc.v5 import samr, transport
 from impacket.dcerpc.v5.dtypes import MAXIMUM_ALLOWED
@@ -16,6 +17,11 @@ if TYPE_CHECKING:
 
 _CACHE_CATEGORY = "local_users"
 _CACHE_TTL_HOURS = 24
+
+
+def _add_user_entries(result: dict[str, int], entries: list[Any]) -> None:
+    for entry in entries:
+        result[str(entry["Name"]).lower()] = entry["RelativeId"]
 
 
 def enumerate_local_users(smb: "SMBConnection", hostname: str) -> dict[str, int]:
@@ -45,6 +51,9 @@ def enumerate_local_users(smb: "SMBConnection", hostname: str) -> dict[str, int]
             debug(f"{hostname}: Using cached local user list ({len(cached)} accounts)")
             return cached
 
+    dce = None
+    server_h = None
+    domain_h = None
     try:
         # Reuse the existing SMB session for the SAMR named pipe
         rpc_transport = transport.SMBTransport(
@@ -86,10 +95,7 @@ def enumerate_local_users(smb: "SMBConnection", hostname: str) -> dict[str, int]
                     preferedMaximumLength=0xFFFFFFFF,
                 )
                 entries = resp["Buffer"]["Buffer"]
-                for entry in entries:
-                    name = str(entry["Name"])
-                    rid = entry["RelativeId"]
-                    result[name.lower()] = rid
+                _add_user_entries(result, entries)
                 # No STATUS_MORE_ENTRIES — this is the final page.
                 break
             except Exception as page_err:
@@ -100,10 +106,7 @@ def enumerate_local_users(smb: "SMBConnection", hostname: str) -> dict[str, int]
                         resp = page_err.get_packet()  # type: ignore[attr-defined]  # impacket raises exception with packet data
                         new_context = resp["EnumerationContext"]
                         entries = resp["Buffer"]["Buffer"]
-                        for entry in entries:
-                            name = str(entry["Name"])
-                            rid = entry["RelativeId"]
-                            result[name.lower()] = rid
+                        _add_user_entries(result, entries)
                         # Guard against server returning same context (infinite loop)
                         if new_context == enum_context:
                             break
@@ -112,14 +115,6 @@ def enumerate_local_users(smb: "SMBConnection", hostname: str) -> dict[str, int]
                         break
                     continue
                 raise
-
-        # Cleanup handles (best effort)
-        try:
-            samr.hSamrCloseHandle(dce, domain_h)
-            samr.hSamrCloseHandle(dce, server_h)
-        except Exception:
-            pass
-        dce.disconnect()
 
         # Cache and report
         _cache = get_cache()
@@ -131,6 +126,17 @@ def enumerate_local_users(smb: "SMBConnection", hostname: str) -> dict[str, int]
     except Exception as exc:
         debug(f"{hostname}: SAMR local user enumeration failed: {exc}")
         return {}
+    finally:
+        # Always release handles/pipe, including on mid-enumeration failures
+        if dce is not None:
+            if domain_h is not None:
+                with contextlib.suppress(Exception):
+                    samr.hSamrCloseHandle(dce, domain_h)
+            if server_h is not None:
+                with contextlib.suppress(Exception):
+                    samr.hSamrCloseHandle(dce, server_h)
+            with contextlib.suppress(Exception):
+                dce.disconnect()
 
 
 def _admin_name(local_users: dict[str, int]) -> str:

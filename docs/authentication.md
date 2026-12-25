@@ -115,8 +115,8 @@ TaskHound validates your credentials before scanning any targets. This exists to
 
 During initialization (before any targets are touched), TaskHound makes:
 
-1. **One SMB authentication attempt** using your main credentials. For NTLM this hits `--dc` (or the first target if no DC is specified). For **Kerberos** it always targets the DC by hostname — taken from `--dc` when that's a hostname/FQDN, otherwise auto-discovered via DNS SRV (`_ldap._tcp.dc._msdcs.<domain>`) — and never a scan target. If only an IP is available under Kerberos, the SMB check is skipped with a warning (an IP can't form the `cifs/<host>` SPN)
-2. **One LDAP bind attempt** against the DC using your dedicated LDAP credentials (only if `--ldap-creds` is specified separately from main auth)
+1. **One SMB authentication attempt** using your main credentials. For NTLM this hits `--dc` (or the first target from `-t`, `--targets-file`, or `--auto-targets` when no DC is specified). For **Kerberos** it always targets the DC by hostname — taken from `--dc` when that's a hostname/FQDN, otherwise auto-discovered via DNS SRV (`_ldap._tcp.dc._msdcs.<domain>`) — and never a scan target. If only an IP is available under Kerberos, the SMB check is skipped with a warning (an IP can't form the `cifs/<host>` SPN)
+2. **One LDAP bind attempt** against the DC using your dedicated LDAP credentials (only if `--ldap-creds` is specified separately from main auth, and `--dc` is set)
 
 If either check detects an authentication failure (`STATUS_LOGON_FAILURE`, `STATUS_ACCOUNT_LOCKED_OUT`, `STATUS_PASSWORD_EXPIRED`, Kerberos pre-auth failures, LDAP `invalidCredentials`, etc.), the tool **hard-aborts immediately** with a clear error message. No targets are scanned. No further authentication attempts are made.
 
@@ -126,7 +126,7 @@ Network errors (timeouts, connection refused) produce a warning but don't abort 
 
 - **Local auth** (`-d '.'`): No domain lockout policy applies to local accounts
 - **Offline mode** (`--offline`, `--offline-disk`): No network authentication at all
-- **No DC or target available**: If neither `--dc` nor `-t` is specified (e.g., `--auto-targets` only), the check is skipped with a warning
+- **No DC or target available**: If neither `--dc` nor any target can be determined from `-t`, `--targets-file`, or `--auto-targets` (including when discovery returns nothing), the check is skipped with a warning
 - **Kerberos with no DC hostname**: If Kerberos is used and no DC hostname can be determined (only an IP given, and DNS-SRV discovery fails), the SMB check is skipped with a warning
 
 ### Cost

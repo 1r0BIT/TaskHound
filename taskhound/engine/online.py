@@ -32,6 +32,7 @@ from ..resolver import (
     is_sid,
     resolve_name_to_sid,
 )
+from ..smb import local_users as _local_users
 from ..smb.connection import (
     _dns_ptr_lookup,
     get_server_fqdn,
@@ -48,6 +49,7 @@ from ..utils.helpers import is_ipv4
 from ..utils.logging import debug as log_debug
 from ..utils.logging import good, info, status, warn
 from .helpers import (
+    _match_gmsa_ntlm_hash,
     perform_credential_validation,
     perform_dpapi_looting,
     prefetch_pwd_last_set,
@@ -55,6 +57,11 @@ from .helpers import (
     setup_backup_directory,
     sort_tasks_by_priority,
 )
+
+
+def enumerate_local_users(smb: Any, hostname: str) -> dict[str, int]:
+    """Enumerate local users through the smb.local_users module seam."""
+    return _local_users.enumerate_local_users(smb, hostname)
 
 
 def _match_decrypted_password(runas: str, decrypted_creds: list, resolved_runas: str | None = None) -> str | None:
@@ -116,6 +123,7 @@ def process_target(
     services: bool = False,
     services_only: bool = False,
     all_service_rows: list | None = None,
+    collect_local_users: bool = True,
 ) -> tuple[list[str], bool | LAPSFailure | None]:
     """
     Connect to `target`, enumerate scheduled tasks, and return printable lines.
@@ -140,6 +148,8 @@ def process_target(
         laps_cache: LAPS credential cache (if LAPS mode enabled)
         validate_creds: Query Task Scheduler RPC to validate stored credentials
         ldap_tier0: Check Tier-0 group membership via LDAP (when no BloodHound data)
+        collect_local_users: Enumerate SAMR local users for OpenGraph bare-local
+            account filtering (also performed when service filtering needs it)
 
     Returns:
         Tuple of (lines, laps_result) where:
@@ -185,6 +195,8 @@ def process_target(
     laps_cred = None  # Track LAPS credentials for RPC reuse
     discovered_hostname = None
     cred_validation_results: dict[str, TaskRunInfo] = {}  # RPC credential validation cache
+    local_users: dict[str, int] = {}
+    local_users_enumerated = False
 
     try:
         # LAPS Mode: Two-phase connection (negotiate -> lookup -> auth)
@@ -225,7 +237,7 @@ def process_target(
                 # Map failure types to human-readable messages
                 laps_failure_labels = {
                     "not_found": "LAPS: No password in cache",
-                    "encrypted": "LAPS: Encrypted (unsupported)",
+                    "encrypted": "LAPS: Encrypted (failed)",
                     "auth_failed": "LAPS: Auth failed",
                     "remote_uac": "LAPS: Remote UAC blocked",
                 }
@@ -278,7 +290,15 @@ def process_target(
         else:
             # Standard mode: Direct SMB connection
             smb = smb_connect(
-                target, domain, username, hashes or password, kerberos=kerberos, dc_ip=dc_ip or "", timeout=timeout, aes_key=aes_key or ""
+                target,
+                domain,
+                username,
+                password=password,
+                hashes=hashes,
+                kerberos=kerberos,
+                dc_ip=dc_ip or "",
+                timeout=timeout,
+                aes_key=aes_key or "",
             )
 
         good(f"{target}: Connected via SMB")
@@ -335,11 +355,15 @@ def process_target(
         elif debug:
             log_debug(f"{target}: Skipping SID lookup (--no-rpc mode)")
 
-        # Enumerate local accounts for dynamic bare-name resolution in OpenGraph
-        # Non-fatal: silently returns {} if SAMR is blocked or fails
-        if not no_rpc:
-            from ..smb.local_users import enumerate_local_users
-            enumerate_local_users(smb, server_fqdn)
+        # Enumerate local accounts for OpenGraph bare-local-account filtering and
+        # service filtering. Done once per target and reused for services.
+        # Non-fatal: enumerate_local_users() returns {} if SAMR is blocked/fails.
+        if not no_rpc and (collect_local_users or services or services_only):
+            try:
+                local_users = enumerate_local_users(smb, server_fqdn or target)
+            except Exception:
+                local_users = {}
+            local_users_enumerated = True
 
         # Credential Guard detection (requires Remote Registry). When full loot
         # is requested, detection runs inside LSA extraction so RemoteRegistry
@@ -482,12 +506,17 @@ def process_target(
                 smb.close()
             return out_lines, laps_result
 
+    # Parse each task XML once; metadata is reused by credential validation,
+    # LDAP prefetch, credential matching and the classification loop.
+    parsed_items: list[tuple[str, bytes, dict[str, str | None]]] = [
+        (rel_path, xml_bytes, parse_task_xml(xml_bytes)) for rel_path, xml_bytes in items
+    ]
+
     # First pass: identify tasks with Password logon type for credential validation
     # Credential validation requires RPC (Task Scheduler pipe), skip if no_rpc is set
     password_task_paths: list[str] = []
     if validate_creds and not no_rpc:
-        for rel_path, xml_bytes in items:
-            meta = parse_task_xml(xml_bytes)
+        for rel_path, _xml_bytes, meta in parsed_items:
             logon_type = (meta.get("logon_type") or "").strip().lower()
             if logon_type == "password":
                 password_task_paths.append(rel_path)
@@ -525,13 +554,15 @@ def process_target(
             aes_key=rpc_aes_key,
             kerberos=rpc_kerberos,
             dc_ip=dc_ip,
+            smb=smb,
+            timeout=timeout,
             debug=debug,
         )
 
     # Create backup directory structure if backup is requested (skip for --services-only)
     backup_target_dir = None
     if not services_only:
-        backup_target_dir = setup_backup_directory(target, backup_dir, debug=debug)
+        backup_target_dir = setup_backup_directory(target, backup_dir)
 
     # LSA extraction via registry-only approach (--loot full)
     # This extracts DPAPI system keys AND service credentials in one pass
@@ -573,11 +604,12 @@ def process_target(
             smb,
             dpapi_key=effective_dpapi_key,
             backup_target_dir=backup_target_dir,
+            task_files=items,
             debug=debug,
         )
         out_lines.extend(loot_lines)
 
-    total = len(items)
+    total = len(parsed_items)
     filtered_count = 0  # Count of tasks that pass should_include filter
     priv_count = 0
     priv_lines: list[str] = []
@@ -586,7 +618,7 @@ def process_target(
     # Pre-fetch pwdLastSet for all unique users via single LDAP batch query
     pwd_cache: PwdLastSetCache = prefetch_pwd_last_set(
         target,
-        items,
+        parsed_items,
         domain=domain,
         dc_ip=dc_ip,
         username=username,
@@ -623,8 +655,7 @@ def process_target(
         debug=debug,
     )
 
-    for rel_path, xml_bytes in items:
-        meta = parse_task_xml(xml_bytes)
+    for rel_path, xml_bytes, meta in parsed_items:
         # Save raw XML to backup directory if requested
         if backup_target_dir:
             try:
@@ -692,7 +723,9 @@ def process_target(
         # Resolve SID early if runas is a SID - store result for credential matching and output
         # This ensures we only resolve once per task, and the result is available for all uses
         # Backend queries are governed by no_rpc/no_ldap; also skip well-known local SIDs
-        # (S-1-5-18 SYSTEM, S-1-5-19, S-1-5-20) since they'll be filtered anyway
+        # (S-1-5-18 SYSTEM, S-1-5-19, S-1-5-20) since they'll be filtered anyway.
+        # runas_display is passed to format_block so it never re-resolves (even on failure).
+        runas_display = runas
         if is_sid(runas):
             # Skip SID resolution for well-known local SIDs that will be filtered out
             # This avoids unnecessary cache lookups for SYSTEM (S-1-5-18), etc.
@@ -710,7 +743,7 @@ def process_target(
                 # Pass full dict (prefix -> FQDN) for trust-aware display
                 known_prefixes: dict[str, Any] | None = hv.hv_domain_sids if hv and hasattr(hv, 'hv_domain_sids') and hv.hv_domain_sids else None
 
-                _, row.resolved_runas = format_runas_with_sid_resolution(
+                runas_display, row.resolved_runas = format_runas_with_sid_resolution(
                     runas,
                     hv_loader=hv,
                     bh_connector=bh_connector,
@@ -748,6 +781,7 @@ def process_target(
                 password=ldap_password or password,
                 hashes=ldap_hashes or hashes,
                 kerberos=kerberos,
+                aes_key=aes_key,
             )
             if bare_sid:
                 row.resolved_runas_sid = bare_sid
@@ -758,17 +792,6 @@ def process_target(
             row.decrypted_password = _match_decrypted_password(runas, decrypted_creds, row.resolved_runas)
 
         row.credential_guard = credguard_status
-        # Determine if the task stores credentials or runs with token/S4U (no saved credentials)
-        logon_type = (meta.get("logon_type") or "").strip()
-        no_saved_creds = (not logon_type) or logon_type.lower() in (
-            "interactivetoken",
-            "s4u",
-            "interactivetokenorpassword",
-        )
-        if no_saved_creds:
-            row.credentials_hint = "no_saved_credentials"
-        elif logon_type.lower() == "password":
-            row.credentials_hint = "stored_credentials"
 
         # Use shared classification logic
         # pwd_cache was pre-fetched before the loop for password freshness analysis
@@ -816,6 +839,7 @@ def process_target(
                     password=password,
                     hashes=hashes,
                     kerberos=kerberos,
+                    aes_key=aes_key,
                     enabled=meta.get("enabled"),
                     ldap_domain=ldap_domain,
                     ldap_user=ldap_user,
@@ -826,6 +850,7 @@ def process_target(
                     concise=concise,
                     cred_validation=row.to_dict() if row.cred_status else None,
                     resolved_runas=row.resolved_runas,
+                    runas_display=runas_display,
                     credential_guard=credguard_status,
                     cache_manager=cache,
                 )
@@ -853,6 +878,7 @@ def process_target(
                     password=password,
                     hashes=hashes,
                     kerberos=kerberos,
+                    aes_key=aes_key,
                     enabled=meta.get("enabled"),
                     ldap_domain=ldap_domain,
                     ldap_user=ldap_user,
@@ -863,6 +889,7 @@ def process_target(
                     concise=concise,
                     cred_validation=row.to_dict() if row.cred_status else None,
                     resolved_runas=row.resolved_runas,
+                    runas_display=runas_display,
                     credential_guard=credguard_status,
                     cache_manager=cache,
                 )
@@ -887,16 +914,17 @@ def process_target(
     # --- Service enumeration (if enabled) ---
     service_lines: list[str] = []
     if services:
-        from ..smb.local_users import enumerate_local_users
         from .helpers import perform_service_enumeration
 
         local_accounts: set | None = None
         if not no_rpc:
-            try:
-                local_users_dict = enumerate_local_users(smb, server_fqdn or target)
-                local_accounts = set(local_users_dict.keys())
-            except Exception:
-                pass
+            if not local_users_enumerated:
+                try:
+                    local_users = enumerate_local_users(smb, server_fqdn or target)
+                except Exception:
+                    local_users = {}
+                local_users_enumerated = True
+            local_accounts = set(local_users.keys())
 
         svc_rows = perform_service_enumeration(
             target,
@@ -939,20 +967,13 @@ def process_target(
 
         # Map gMSA NTLM hashes to task rows running as gMSA accounts
         if lsa_result and lsa_result.gmsa_credentials and all_rows:
-            from .helpers import _compute_gmsa_hmac
-
             for row in all_rows:
                 runas = getattr(row, "runas", None) or ""
                 if not runas.endswith("$") or "\\" not in runas:
                     continue
-                row_netbios = runas.split("\\")[0].upper()
-                account = runas.split("\\")[1]
-                expected_hmac = _compute_gmsa_hmac(row_netbios, account)
-                if expected_hmac:
-                    for gmsa_cred in lsa_result.gmsa_credentials:
-                        if gmsa_cred.gmsa_id == expected_hmac:
-                            row.decrypted_password = f"NTLM:{gmsa_cred.ntlm_hash}"
-                            break
+                ntlm = _match_gmsa_ntlm_hash(runas, lsa_result.gmsa_credentials)
+                if ntlm:
+                    row.decrypted_password = ntlm
 
         if svc_rows and all_service_rows is not None:
             all_service_rows.extend(svc_rows)
@@ -974,7 +995,6 @@ def process_target(
                         hostname=hostname,
                         reason=svc_row.reason,
                         password_analysis=svc_row.password_analysis,
-                        resolved_runas=svc_row.resolved_runas,
                         credential_guard=svc_row.credential_guard,
                         decrypted_password=svc_row.decrypted_password,
                     )

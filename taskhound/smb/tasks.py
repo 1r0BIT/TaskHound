@@ -63,17 +63,19 @@ def crawl_tasks(smb: SMBConnection, include_ms: bool = False) -> list[tuple[str,
     results: list[tuple[str, bytes]] = []
     share = "C$"
 
-    # Verify access to root first
-    try:
-        # Just list the root to ensure we have access
-        # We don't use the result here, just check for exception
-        smb.listPath(share, TASK_ROOT + "\\*")
-    except Exception as e:
-        # If we can't list the root, we can't crawl. Raise immediately.
-        raise Exception(f"Failed to access {TASK_ROOT}: {e}") from e
-
     def recurse(cur: str):
-        for is_dir, name in smb_listdir(smb, share, cur):
+        # The root listing doubles as the access check: if we cannot list it
+        # there is nothing to crawl, so propagate the failure to the caller.
+        try:
+            entries = smb_listdir(smb, share, cur)
+        except Exception:
+            if cur == TASK_ROOT:
+                raise
+            # An unreadable subdirectory must not abort the whole crawl.
+            warn(f"Failed to list {cur}: continuing with remaining directories")
+            return
+
+        for is_dir, name in entries:
             # skip Microsoft subtree for speed unless explicitly asked
             if (not include_ms) and name.lower() == "microsoft" and cur.lower().endswith("windows\\system32\\tasks"):
                 continue
@@ -93,5 +95,5 @@ def crawl_tasks(smb: SMBConnection, include_ms: bool = False) -> list[tuple[str,
     try:
         recurse(TASK_ROOT)
     except Exception as e:
-        warn(f"Crawl error under {TASK_ROOT}: {e}")
+        raise Exception(f"Failed to access {TASK_ROOT}: {e}") from e
     return results

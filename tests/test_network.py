@@ -59,6 +59,28 @@ class TestNetwork:
 
         mock_warn.assert_called_with("LDAP test skipped - no credentials available (password or hashes)")
 
+    @patch("taskhound.utils.network.good")
+    @patch("taskhound.utils.network.info")
+    @patch("taskhound.utils.network.resolve_sid_via_ldap")
+    @patch("taskhound.utils.network.extract_domain_sid_from_hv")
+    def test_verify_ldap_connection_forwards_aes_key(self, mock_extract, mock_resolve, mock_info, mock_good):
+        """AES-key Kerberos creds are accepted without password/hashes and forwarded."""
+        mock_extract.return_value = "S-1-5-21-123-456-789-500"
+        mock_resolve.return_value = "Administrator"
+
+        verify_ldap_connection(
+            domain="corp.local",
+            dc_ip="192.168.1.10",
+            username="user",
+            password=None,
+            hashes=None,
+            kerberos=True,
+            no_ldap=False,
+            aes_key="ab" * 16,
+        )
+
+        assert mock_resolve.call_args.kwargs["aes_key"] == "ab" * 16
+
     @patch("taskhound.utils.network.resolve_sid_via_ldap")
     @patch("taskhound.utils.network.extract_domain_sid_from_hv")
     @patch("taskhound.utils.network.warn")

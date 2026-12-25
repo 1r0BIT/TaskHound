@@ -3,13 +3,8 @@
 from datetime import datetime
 from unittest.mock import Mock, patch
 
-import pytest
-
 from taskhound.smb.task_rpc import (
-    ACCOUNT_BLOCKED_CODES,
-    PASSWORD_INVALID_CODES,
     PASSWORD_VALID_CODES,
-    TASK_RUNNABLE_CODES,
     TASK_SCHEDULER_CODES,
     CredentialStatus,
     TaskRunInfo,
@@ -109,45 +104,6 @@ class TestReturnCodeSets:
     def test_password_valid_codes_contains_file_not_found(self):
         """Test FILE_NOT_FOUND code is in PASSWORD_VALID_CODES."""
         assert 0x00000002 in PASSWORD_VALID_CODES
-
-    def test_account_restricted_codes_contains_logon_type_not_granted(self):
-        """Test ERROR_LOGON_TYPE_NOT_GRANTED is in ACCOUNT_RESTRICTED_CODES (documentation only)."""
-        from taskhound.smb.task_rpc import ACCOUNT_RESTRICTED_CODES
-        assert 0x80070569 in ACCOUNT_RESTRICTED_CODES
-
-    def test_task_runnable_codes_subset_of_valid(self):
-        """Test TASK_RUNNABLE_CODES is subset of PASSWORD_VALID_CODES."""
-        assert TASK_RUNNABLE_CODES.issubset(PASSWORD_VALID_CODES)
-
-    def test_task_runnable_codes_contains_success(self):
-        """Test SUCCESS code is in TASK_RUNNABLE_CODES."""
-        assert 0x00000000 in TASK_RUNNABLE_CODES
-
-    def test_password_invalid_codes_contains_logon_failure(self):
-        """Test ERROR_LOGON_FAILURE is in PASSWORD_INVALID_CODES."""
-        assert 0x8007052E in PASSWORD_INVALID_CODES
-
-    def test_password_invalid_codes_contains_no_such_user(self):
-        """Test ERROR_NO_SUCH_USER is in PASSWORD_INVALID_CODES."""
-        assert 0x80070525 in PASSWORD_INVALID_CODES
-
-    def test_account_blocked_codes_contains_disabled(self):
-        """Test ERROR_ACCOUNT_DISABLED is in ACCOUNT_BLOCKED_CODES."""
-        assert 0x80070533 in ACCOUNT_BLOCKED_CODES  # Win32 0x0533 = 1331
-
-    def test_account_blocked_codes_contains_locked_out(self):
-        """Test ERROR_ACCOUNT_LOCKED_OUT is in ACCOUNT_BLOCKED_CODES."""
-        assert 0x80070775 in ACCOUNT_BLOCKED_CODES
-
-    def test_no_overlap_invalid_valid(self):
-        """Test no overlap between invalid and valid codes."""
-        overlap = PASSWORD_INVALID_CODES & PASSWORD_VALID_CODES
-        assert len(overlap) == 0
-
-    def test_no_overlap_blocked_valid(self):
-        """Test no overlap between blocked and valid codes."""
-        overlap = ACCOUNT_BLOCKED_CODES & PASSWORD_VALID_CODES
-        assert len(overlap) == 0
 
 
 class TestGetReturnCodeDescription:
@@ -290,89 +246,6 @@ class TestTaskSchedulerRPCDisconnect:
         assert rpc._dce is None
 
 
-class TestTaskSchedulerRPCContextManager:
-    """Tests for TaskSchedulerRPC context manager."""
-
-    @patch.object(TaskSchedulerRPC, 'connect')
-    @patch.object(TaskSchedulerRPC, 'disconnect')
-    def test_context_manager_enter_exit(self, mock_disconnect, mock_connect):
-        """Test context manager enters and exits correctly."""
-        mock_connect.return_value = True
-
-        rpc = TaskSchedulerRPC(
-            target="192.168.1.100",
-            domain="DOMAIN",
-            username="admin",
-            password="pass",
-        )
-
-        with rpc as client:
-            assert client is rpc
-            mock_connect.assert_called_once()
-
-        mock_disconnect.assert_called_once()
-
-    @patch.object(TaskSchedulerRPC, 'connect')
-    @patch.object(TaskSchedulerRPC, 'disconnect')
-    def test_context_manager_exit_on_exception(self, mock_disconnect, mock_connect):
-        """Test context manager exits on exception."""
-        mock_connect.return_value = True
-
-        rpc = TaskSchedulerRPC(
-            target="192.168.1.100",
-            domain="DOMAIN",
-            username="admin",
-            password="pass",
-        )
-
-        with pytest.raises(ValueError), rpc:
-            raise ValueError("Test error")
-
-        mock_disconnect.assert_called_once()
-
-    @patch.object(TaskSchedulerRPC, 'connect')
-    def test_enter_returns_self(self, mock_connect):
-        """Test __enter__ method returns self."""
-        mock_connect.return_value = True
-        rpc = TaskSchedulerRPC(
-            target="192.168.1.100",
-            domain="DOMAIN",
-            username="admin",
-            password="pass",
-        )
-
-        # Call __enter__ directly - this exercises lines 207-210
-        result = rpc.__enter__()
-        assert result is rpc
-        mock_connect.assert_called_once()
-
-    def test_exit_returns_false(self):
-        """Test __exit__ returns False (doesn't suppress exceptions)."""
-        rpc = TaskSchedulerRPC(
-            target="192.168.1.100",
-            domain="DOMAIN",
-            username="admin",
-            password="pass",
-        )
-
-        # Call __exit__ directly - this exercises lines 212-215
-        result = rpc.__exit__(None, None, None)
-        assert result is False
-
-    def test_exit_with_exception_returns_false(self):
-        """Test __exit__ returns False even with exception."""
-        rpc = TaskSchedulerRPC(
-            target="192.168.1.100",
-            domain="DOMAIN",
-            username="admin",
-            password="pass",
-        )
-
-        # Call __exit__ with exception info - ensures False is returned not None
-        result = rpc.__exit__(ValueError, ValueError("test"), None)
-        assert result is False
-
-
 class TestTaskSchedulerRPCInterpretReturnCode:
     """Tests for TaskSchedulerRPC._interpret_return_code method."""
 
@@ -404,51 +277,6 @@ class TestTaskSchedulerRPCInterpretReturnCode:
         assert status == CredentialStatus.VALID
         assert valid is True
         assert hijackable is True
-
-    def test_interpret_logon_type_not_granted(self):
-        """Test interpreting ERROR_LOGON_TYPE_NOT_GRANTED code.
-
-        NOTE: This code should never appear via RPC in practice (Windows doesn't
-        record batch logon failures), but we handle it for robustness.
-        """
-        last_run = datetime(2024, 1, 1)
-        status, valid, hijackable, detail = self.rpc._interpret_return_code(
-            0x80070569, last_run
-        )
-        assert status == CredentialStatus.VALID_RESTRICTED
-        assert valid is True
-        assert hijackable is False
-        assert "unexpected via RPC" in detail
-
-    def test_interpret_logon_failure(self):
-        """Test interpreting ERROR_LOGON_FAILURE code.
-
-        NOTE: This code should never appear via RPC in practice (Windows doesn't
-        record auth failures), but we handle it for robustness.
-        """
-        last_run = datetime(2024, 1, 1)
-        status, valid, hijackable, detail = self.rpc._interpret_return_code(
-            0x8007052E, last_run
-        )
-        assert status == CredentialStatus.INVALID
-        assert valid is False
-        assert hijackable is False
-        assert "unexpected via RPC" in detail
-
-    def test_interpret_account_disabled(self):
-        """Test interpreting ERROR_ACCOUNT_DISABLED code.
-
-        NOTE: This code should never appear via RPC in practice (Windows doesn't
-        record account status failures), but we handle it for robustness.
-        """
-        last_run = datetime(2024, 1, 1)
-        status, valid, hijackable, detail = self.rpc._interpret_return_code(
-            0x80070533, last_run  # ERROR_ACCOUNT_DISABLED (Win32 0x0533)
-        )
-        assert status == CredentialStatus.BLOCKED
-        assert valid is False
-        assert hijackable is False
-        assert "unexpected via RPC" in detail
 
     def test_interpret_unknown_code(self):
         """Test interpreting unknown code."""
@@ -761,3 +589,103 @@ class TestTaskSchedulerRPCConnect:
 
         assert result is False
         assert self.rpc._dce is None
+
+    @patch('taskhound.smb.task_rpc.transport')
+    @patch('taskhound.smb.task_rpc.tsch')
+    def test_connect_applies_timeout(self, mock_tsch, mock_transport):
+        """Configured timeout must be passed to the transport."""
+        mock_dce = Mock()
+        mock_rpc_transport = Mock()
+        mock_rpc_transport.get_dce_rpc.return_value = mock_dce
+        mock_transport.DCERPCTransportFactory.return_value = mock_rpc_transport
+
+        rpc = TaskSchedulerRPC(
+            target="192.168.1.100",
+            domain="DOMAIN",
+            username="admin",
+            password="pass",
+            timeout=15,
+        )
+        assert rpc.connect() is True
+        mock_rpc_transport.set_connect_timeout.assert_called_once_with(15)
+
+    @patch('taskhound.smb.task_rpc.transport')
+    @patch('taskhound.smb.task_rpc.tsch')
+    def test_connect_reuses_existing_smb_session(self, mock_tsch, mock_transport):
+        """Supplied SMBConnection is reused for \\pipe\\atsvc."""
+        smb = Mock()
+        smb.getRemoteName.return_value = "DC01"
+        smb.getRemoteHost.return_value = "10.0.0.1"
+        mock_dce = Mock()
+        mock_rpc_transport = Mock()
+        mock_rpc_transport.get_dce_rpc.return_value = mock_dce
+        mock_transport.SMBTransport.return_value = mock_rpc_transport
+
+        rpc = TaskSchedulerRPC(
+            target="192.168.1.100",
+            domain="DOMAIN",
+            username="admin",
+            password="pass",
+            smb=smb,
+            timeout=12,
+        )
+        assert rpc.connect() is True
+        mock_transport.SMBTransport.assert_called_once_with(
+            "DC01",
+            filename=r"\atsvc",
+            smb_connection=smb,
+            remote_host="10.0.0.1",
+        )
+        mock_transport.DCERPCTransportFactory.assert_not_called()
+        mock_rpc_transport.set_credentials.assert_not_called()
+        mock_rpc_transport.set_connect_timeout.assert_called_once_with(12)
+
+    @patch('taskhound.smb.task_rpc.transport')
+    @patch('taskhound.smb.task_rpc.tsch')
+    def test_connect_failure_pipe_close_only_for_shared_smb(self, mock_tsch, mock_transport):
+        """Failure on a shared SMB session closes only the atsvc pipe handle."""
+        smb = Mock()
+        smb.getRemoteName.return_value = "DC01"
+        smb.getRemoteHost.return_value = "10.0.0.1"
+        mock_dce = Mock()
+        mock_dce.bind.side_effect = Exception("rpc_s_access_denied")
+        tp = Mock()
+        tp.get_smb_connection.return_value = smb
+        tp._SMBTransport__tid = 5
+        tp._SMBTransport__handle = 7
+        mock_dce.get_rpc_transport.return_value = tp
+        mock_rpc_transport = Mock()
+        mock_rpc_transport.get_dce_rpc.return_value = mock_dce
+        mock_transport.SMBTransport.return_value = mock_rpc_transport
+
+        rpc = TaskSchedulerRPC(
+            target="192.168.1.100",
+            domain="DOMAIN",
+            username="admin",
+            password="pass",
+            smb=smb,
+        )
+        assert rpc.connect() is False
+        assert rpc._dce is None
+        smb.closeFile.assert_called_once_with(5, 7)
+        mock_dce.disconnect.assert_not_called()
+
+    @patch('taskhound.smb.task_rpc.transport')
+    @patch('taskhound.smb.task_rpc.tsch')
+    def test_connect_failure_disconnects_own_transport(self, mock_tsch, mock_transport):
+        """A dedicated transport is disconnected on connect/bind failure."""
+        mock_dce = Mock()
+        mock_dce.bind.side_effect = Exception("bind failed")
+        mock_rpc_transport = Mock()
+        mock_rpc_transport.get_dce_rpc.return_value = mock_dce
+        mock_transport.DCERPCTransportFactory.return_value = mock_rpc_transport
+
+        rpc = TaskSchedulerRPC(
+            target="192.168.1.100",
+            domain="DOMAIN",
+            username="admin",
+            password="pass",
+        )
+        assert rpc.connect() is False
+        assert rpc._dce is None
+        mock_dce.disconnect.assert_called_once()

@@ -1,10 +1,40 @@
+import importlib
 import sys
+from typing import TYPE_CHECKING, Any
 
-from ..resolver import extract_domain_sid_from_hv
-from ..resolver.backends import resolve_sid_via_ldap
 from .dns import discover_domain_controllers
-from .helpers import domain_to_base_dn, is_ipv4
+from .helpers import domain_to_base_dn, is_ipv4, parse_ntlm_hashes
 from .logging import good, info, warn
+
+if TYPE_CHECKING:
+    from ..resolver import extract_domain_sid_from_hv
+    from ..resolver.backends import resolve_sid_via_ldap
+
+# Resolver imports pull impacket/cryptography; defer them until LDAP tests run.
+_LAZY_IMPORTS = {
+    "extract_domain_sid_from_hv": ("..resolver", "extract_domain_sid_from_hv"),
+    "resolve_sid_via_ldap": ("..resolver.backends", "resolve_sid_via_ldap"),
+}
+
+
+def _resolve_lazy(name: str) -> Any:
+    module_name, attr = _LAZY_IMPORTS[name]
+    return getattr(importlib.import_module(module_name, __package__), attr)
+
+
+def __getattr__(name: str) -> Any:
+    if name not in _LAZY_IMPORTS:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    value = _resolve_lazy(name)
+    globals()[name] = value
+    return value
+
+
+def _ensure_loaded(*names: str) -> None:
+    """Load deferred symbols into module globals, preserving patched attributes."""
+    for name in names:
+        if name not in globals():
+            globals()[name] = _resolve_lazy(name)
 
 
 def preflight_credential_check(
@@ -79,7 +109,8 @@ def preflight_credential_check(
                 target=smb_target,
                 domain=domain,
                 username=username,
-                password=hashes or password,
+                password=password,
+                hashes=hashes,
                 kerberos=kerberos,
                 dc_ip=dc_ip,
                 timeout=timeout,
@@ -143,8 +174,15 @@ def preflight_credential_check(
         from impacket.ldap import ldap as ldap_mod
 
         base_dn = domain_to_base_dn(eff_ldap_domain)
+        lmhash, nthash = parse_ntlm_hashes(eff_ldap_hashes)
         conn = ldap_mod.LDAPConnection(f"ldap://{ldap_target}", base_dn)
-        conn.login(eff_ldap_user, eff_ldap_pass or "", eff_ldap_domain)
+        conn.login(
+            eff_ldap_user,
+            eff_ldap_pass or "",
+            eff_ldap_domain,
+            lmhash=lmhash,
+            nthash=nthash,
+        )
         # Quick search to confirm we have read access
         conn.search(searchFilter="(objectClass=domain)", attributes=["distinguishedName"], sizeLimit=1)
         good(f"Pre-flight: LDAP credentials validated ({eff_ldap_user}@{eff_ldap_domain} → {ldap_target})")
@@ -185,6 +223,7 @@ def verify_ldap_connection(
     ldap_password: str | None = None,
     ldap_hashes: str | None = None,
     hv_loader=None,
+    aes_key: str | None = None,
 ):
     """Test LDAP connection and SID resolution capability during initialization."""
     if no_ldap:
@@ -199,8 +238,8 @@ def verify_ldap_connection(
         domain, username, password, hashes, ldap_domain, ldap_user, ldap_password, ldap_hashes
     )
 
-    # LDAP SID resolution now supports both passwords and NTLM hashes!
-    if not test_password and not test_hashes:
+    # LDAP SID resolution supports passwords, NTLM hashes, and Kerberos AES keys.
+    if not test_password and not test_hashes and not aes_key:
         warn("LDAP test skipped - no credentials available (password or hashes)")
         return
 
@@ -225,6 +264,7 @@ def verify_ldap_connection(
     # Since we don't know the exact domain SID, we'll use a fallback approach
     try:
         # Try to get a realistic test SID from BloodHound data first
+        _ensure_loaded("extract_domain_sid_from_hv", "resolve_sid_via_ldap")
         test_sid = extract_domain_sid_from_hv(hv_loader)
 
         if not test_sid:
@@ -235,22 +275,27 @@ def verify_ldap_connection(
             info("Using domain SID derived from BloodHound data for realistic testing")
 
         info(f"Testing SID resolution with: {test_sid}")
-        result = resolve_sid_via_ldap(test_sid, test_domain, dc_ip, test_username, test_password, test_hashes, kerberos)
+        result = resolve_sid_via_ldap(
+            test_sid,
+            test_domain,
+            dc_ip,
+            test_username,
+            test_password,
+            test_hashes,
+            kerberos,
+            aes_key=aes_key,
+        )
 
         if result:
             good(f"LDAP test successful: {test_sid} -> {result}")
             good("SID resolution initialized and ready")
         else:
             # Check if the domain SID from BloodHound matches the target domain
-            if test_sid:
-                test_domain_sid = "-".join(test_sid.split("-")[:-1])  # Remove RID to get domain SID
-                warn(f"LDAP test failed: Could not resolve {test_sid}")
-                info("This may be normal if BloodHound data is from a different domain than the target")
-                info(f"BloodHound domain SID: {test_domain_sid}")
-                info("SID resolution will still work for actual SIDs from the target domain")
-            else:
-                warn(f"LDAP test failed: Could not resolve {test_sid}")
-                warn("SID resolution may not work properly")
+            test_domain_sid = "-".join(test_sid.split("-")[:-1])  # Remove RID to get domain SID
+            warn(f"LDAP test failed: Could not resolve {test_sid}")
+            info("This may be normal if BloodHound data is from a different domain than the target")
+            info(f"BloodHound domain SID: {test_domain_sid}")
+            info("SID resolution will still work for actual SIDs from the target domain")
 
     except ImportError as e:
         warn(f"LDAP test failed: Missing dependencies - {e}")

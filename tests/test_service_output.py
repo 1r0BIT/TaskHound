@@ -4,6 +4,7 @@ import csv
 import json
 import os
 import tempfile
+from unittest.mock import patch
 
 from taskhound.models.service import ServiceRow
 from taskhound.output.writer import (
@@ -85,6 +86,10 @@ class TestWriteServiceCsv:
                 reader = csv.DictReader(f)
                 rows = list(reader)
 
+            assert reader.fieldnames is not None
+            assert "service_name" in reader.fieldnames
+            assert "start_name" in reader.fieldnames
+            assert "resolved_runas" not in reader.fieldnames
             assert len(rows) == 2
             assert rows[0]["service_name"] == "MSSQLSERVER"
             assert rows[0]["start_name"] == "CORP\\sqladmin"
@@ -100,23 +105,41 @@ class TestWriteServiceCsv:
                 reader = csv.DictReader(f)
                 rows = list(reader)
 
+            assert reader.fieldnames is not None
+            assert "service_name" in reader.fieldnames
+            assert "resolved_runas" not in reader.fieldnames
             assert len(rows) == 0
 
 
 class TestSummaryWithServices:
-    def test_summary_includes_service_counts(self):
-        """Verify summary table function accepts service_rows parameter."""
+    @patch("taskhound.output.summary.rich_summary_table")
+    def test_summary_includes_service_counts(self, mock_table):
+        """Summary table receives service rows alongside task counts."""
         from taskhound.output.summary import print_summary_table
 
         task_rows = [{"host": "dc01", "type": "TASK"}]
         svc_rows = _sample_service_rows()
 
-        # Should not raise
         print_summary_table(
             task_rows,
             has_hv_data=True,
             service_rows=svc_rows,
         )
+
+        mock_table.assert_called_once()
+        host_stats = mock_table.call_args[0][0]
+        assert host_stats["dc01"]["normal"] == 1
+        assert host_stats["dc01.corp.local"]["tier0"] == 1
+        assert host_stats["dc01.corp.local"]["services"] == 1
+
+    @patch("taskhound.output.summary.rich_summary_table")
+    def test_summary_ignores_skipped_service_rows(self, mock_table):
+        from taskhound.output.summary import print_summary_table
+
+        skipped = ServiceRow.skipped("dc01.corp.local", "Duplicate of dc02")
+        print_summary_table([], service_rows=[skipped])
+
+        mock_table.assert_not_called()
 
 
 class TestHtmlReportWithServices:
@@ -154,3 +177,21 @@ class TestHtmlReportWithServices:
 
             # With no services, service count shouldn't appear in header
             assert "Services Found" not in html
+
+    def test_html_report_excludes_skipped_service_rows(self):
+        from taskhound.output.html_report import generate_html_report
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            path = os.path.join(tmpdir, "report.html")
+            svc_rows = [
+                ServiceRow.skipped("dup.corp.local", "Duplicate of dc01"),
+                ServiceRow(host="dc01.corp.local", service_name="MSSQLSERVER", type="TIER-0"),
+            ]
+
+            generate_html_report([], path, service_rows=svc_rows)
+
+            with open(path) as f:
+                html = f.read()
+
+            assert "dup.corp.local" not in html
+            assert "MSSQLSERVER" in html

@@ -80,7 +80,6 @@ def _clean_failure_reason(reason: str) -> str:
 
 def print_summary_table(
     all_rows: list[Any],
-    backup_dir: str | None = None,
     has_hv_data: bool = False,
     has_tier0_detection: bool = False,
     service_rows: list[Any] | None = None,
@@ -102,6 +101,9 @@ def print_summary_table(
         task_type = row_dict.get("type", "TASK")
         reason = row_dict.get("reason", "")
 
+        if task_type == "SKIPPED":
+            continue
+
         if host not in host_stats:
             host_stats[host] = {"tier0": 0, "privileged": 0, "normal": 0, "services": 0, "status": "[+]", "failure_reason": ""}
 
@@ -121,6 +123,9 @@ def print_summary_table(
             row_dict = row.to_dict() if hasattr(row, "to_dict") else row
             host = row_dict.get("host", "Unknown")
             svc_type = row_dict.get("type", "SERVICE")
+
+            if svc_type in ("FAILURE", "SKIPPED"):
+                continue
 
             if host not in host_stats:
                 host_stats[host] = {"tier0": 0, "privileged": 0, "normal": 0, "services": 0, "status": "[+]", "failure_reason": ""}
@@ -155,6 +160,8 @@ def print_decrypted_credentials(all_rows: list[Any], service_rows: list[Any] | N
     creds_found = []
     for row in all_rows:
         row_dict = row.to_dict() if hasattr(row, "to_dict") else row
+        if row_dict.get("type") in ("SKIPPED", "FAILURE"):
+            continue
 
         decrypted_password = row_dict.get("decrypted_password")
         if decrypted_password:
@@ -174,6 +181,8 @@ def print_decrypted_credentials(all_rows: list[Any], service_rows: list[Any] | N
     # Also collect service credentials
     for row in (service_rows or []):
         row_dict = row.to_dict() if hasattr(row, "to_dict") else row
+        if row_dict.get("type") in ("SKIPPED", "FAILURE"):
+            continue
 
         decrypted_password = row_dict.get("decrypted_password")
         if decrypted_password:

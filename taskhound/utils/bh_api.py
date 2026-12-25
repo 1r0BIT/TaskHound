@@ -123,6 +123,9 @@ def enumerate_computers_from_bloodhound(
         headers=headers,
         timeout=timeout,
     )
+    if response.status_code == 404:
+        # BHCE returns HTTP 404 for Cypher queries with no matching nodes.
+        return []
     response.raise_for_status()
 
     data = response.json()

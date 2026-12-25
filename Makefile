@@ -1,4 +1,4 @@
-.PHONY: help install install-dev test test-fast lint format type-check clean
+.PHONY: help install install-dev test lint format type-check clean
 
 help:
 	@echo "TaskHound Development Commands:"
@@ -6,7 +6,6 @@ help:
 	@echo "  make install          - Install production dependencies"
 	@echo "  make install-dev      - Install development dependencies"
 	@echo "  make test             - Run full test suite with coverage"
-	@echo "  make test-fast        - Run tests without slow/live tests"
 	@echo "  make lint             - Run ruff linter"
 	@echo "  make format           - Format code with ruff"
 	@echo "  make type-check       - Run mypy type checker"
@@ -21,9 +20,6 @@ install-dev:
 
 test:
 	pytest
-
-test-fast:
-	pytest -m "not slow and not live"
 
 lint:
 	ruff check taskhound/ tests/

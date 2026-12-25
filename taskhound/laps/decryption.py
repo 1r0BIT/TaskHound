@@ -1,4 +1,5 @@
 # LAPS Encrypted Password Decryption (Windows LAPS / DPAPI-NG)
+import contextlib
 import json
 from dataclasses import dataclass, field
 from typing import Any
@@ -40,6 +41,7 @@ class LAPSDecryptionContext:
     password: str | None = None
     lmhash: str = ""
     nthash: str = ""
+    aes_key: str = ""
     kerberos: bool = False
     kdc_host: str | None = None
     dns_server: str | None = None
@@ -55,6 +57,7 @@ class LAPSDecryptionContext:
         password: str | None = None,
         hashes: str | None = None,
         kerberos: bool = False,
+        aes_key: str | None = None,
         kdc_host: str | None = None,
         dns_server: str | None = None,
     ) -> "LAPSDecryptionContext":
@@ -73,7 +76,8 @@ class LAPSDecryptionContext:
             password=password,
             lmhash=lmhash,
             nthash=nthash,
-            kerberos=kerberos,
+            aes_key=aes_key or "",
+            kerberos=kerberos or bool(aes_key),
             kdc_host=kdc_host,
             dns_server=dns_server,
         )
@@ -155,7 +159,7 @@ def decrypt_laps_password(
     try:
         # Compute the Key Encryption Key (KEK)
         kek = compute_kek(gke, key_id)
-        debug(f"LAPS: Computed KEK: {kek.hex()[:32]}...")
+        debug(f"LAPS: Computed KEK ({len(kek)} bytes)")
 
         # Extract IV from content encryption parameters
         enc_content_param = bytes(
@@ -166,7 +170,7 @@ def decrypt_laps_password(
 
         # Unwrap the Content Encryption Key (CEK)
         cek = unwrap_cek(kek, bytes(kek_recipient_info["encryptedKey"]))
-        debug(f"LAPS: Unwrapped CEK: {cek.hex()[:32]}...")
+        debug(f"LAPS: Unwrapped CEK ({len(cek)} bytes)")
 
         # Decrypt the password
         # The 'remaining' data contains the encrypted content (not in PKCS#7 structure)
@@ -174,10 +178,10 @@ def decrypt_laps_password(
 
         # Remove padding (last 18 bytes are padding/signature)
         json_data = plaintext[:-18].decode("utf-16-le")
-        debug(f"LAPS: Decrypted JSON: {json_data}")
 
         # Parse the JSON to extract password and username
         data = json.loads(json_data)
+        debug(f"LAPS: Decrypted password payload fields: {sorted(data.keys())}")
         password = data.get("p", "")
         username = data.get("n", "Administrator")
 
@@ -206,6 +210,7 @@ def _get_group_key_envelope(
     Raises:
         LAPSError: If RPC connection or GetKey call fails
     """
+    dce = None
     try:
         # Resolve the MS-GKDI endpoint
         dest_host = ctx.dns_server if ctx.dns_server else ctx.domain
@@ -227,6 +232,7 @@ def _get_group_key_envelope(
                 domain=ctx.domain,
                 lmhash=ctx.lmhash,
                 nthash=ctx.nthash,
+                aesKey=ctx.aes_key,
             )
 
         if ctx.kerberos:
@@ -262,3 +268,7 @@ def _get_group_key_envelope(
 
     except Exception as e:
         raise LAPSError(f"MS-GKDI GetKey failed: {e}") from e
+    finally:
+        if dce is not None:
+            with contextlib.suppress(Exception):
+                dce.disconnect()

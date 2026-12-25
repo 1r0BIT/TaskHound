@@ -2,6 +2,7 @@
 import contextlib
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from math import ceil
 from typing import Optional
 
 from ..utils.cache_manager import get_cache
@@ -95,21 +96,29 @@ class LAPSCache:
             else normalized_name
         )
 
+        previous = self._cache.get(key)
+        if previous is not None:
+            self._adjust_counts(previous, -1)
+
         self._cache[key] = cred
 
         # Update statistics
-        if cred.encrypted:
-            self.encrypted_count += 1
-        elif cred.laps_type == "legacy":
-            self.legacy_count += 1
-        elif cred.laps_type in ("mslaps", "mslaps-encrypted"):
-            # Both plaintext and decrypted-encrypted count as Windows LAPS
-            self.mslaps_count += 1
+        self._adjust_counts(cred, 1)
 
         # Persist to SQLite cache if enabled
         # Don't persist encrypted/failed credentials - they should be retried with fresh auth
         if persist and not cred.encrypted:
             self._persist_credential(key, cred)
+
+    def _adjust_counts(self, cred: LAPSCredential, delta: int) -> None:
+        """Adjust credential type counters for one cache entry."""
+        if cred.encrypted:
+            self.encrypted_count += delta
+        elif cred.laps_type == "legacy":
+            self.legacy_count += delta
+        elif cred.laps_type in ("mslaps", "mslaps-encrypted"):
+            # Both plaintext and decrypted-encrypted count as Windows LAPS
+            self.mslaps_count += delta
 
     def _persist_credential(self, key: str, cred: LAPSCredential) -> None:
         """Save credential to persistent SQLite cache"""
@@ -120,15 +129,17 @@ class LAPSCache:
         # Calculate TTL based on LAPS expiration
         # Default to 8 hours if no expiration (typical LAPS rotation is 24h+)
         if cred.expiration:
-            # Use actual expiration, but cap at 24 hours
+            # Use actual expiration, rounded up to whole hours (never below 1 hour)
+            # and capped at 24 hours. Truncating sub-hour TTLs to 0 made entries expire
+            # immediately.
             ttl_seconds = (cred.expiration - datetime.now(UTC)).total_seconds()
-            ttl_hours = min(max(ttl_seconds / 3600, 0.1), 24)  # Min 6 minutes, max 24 hours
+            ttl_hours = min(max(ceil(ttl_seconds / 3600), 1), 24)
         else:
             ttl_hours = 8  # Default for legacy LAPS without expiration info
 
         try:
-            cache.set(LAPS_CACHE_CATEGORY, key, cred.to_cache_dict(), ttl_hours=int(ttl_hours))
-            debug(f"LAPS: Cached {key} (TTL: {ttl_hours:.1f}h)")
+            cache.set(LAPS_CACHE_CATEGORY, key, cred.to_cache_dict(), ttl_hours=ttl_hours)
+            debug(f"LAPS: Cached {key} (TTL: {ttl_hours}h)")
         except Exception as e:
             debug(f"LAPS: Failed to persist {key}: {e}")
 
@@ -200,6 +211,7 @@ class LAPSCache:
             if cred:
                 # Promote to in-memory cache (don't re-persist)
                 self._cache[key] = cred
+                self._adjust_counts(cred, 1)
                 self.from_persistent_cache += 1
                 return cred
 
@@ -255,6 +267,7 @@ class LAPSCache:
             cache = cls(domain=domain)
             loaded = 0
             expired = 0
+            incomplete = False
 
             # Normalize domain for comparison
             domain_prefix = f"{domain.upper()}\\" if domain else None
@@ -278,6 +291,7 @@ class LAPSCache:
                     cred = LAPSCredential.from_cache_dict(data)
                     if cred.is_expired():
                         expired += 1
+                        incomplete = True
                         # Clean up expired entry
                         sqlite_cache.delete(LAPS_CACHE_CATEGORY, key)
                         continue
@@ -285,28 +299,34 @@ class LAPSCache:
                     # Skip encrypted credentials - they should be retried with fresh auth
                     # (these shouldn't be in the cache anymore, but handle legacy entries)
                     if cred.encrypted:
+                        incomplete = True
                         debug(f"LAPS: Skipping encrypted cached credential {key} (requires fresh auth)")
                         sqlite_cache.delete(LAPS_CACHE_CATEGORY, key)
                         continue
 
                     # Add to cache without re-persisting
                     cache._cache[normalized_key] = cred
-                    if cred.laps_type == "legacy":
-                        cache.legacy_count += 1
-                    elif cred.laps_type in ("mslaps", "mslaps-encrypted"):
-                        cache.mslaps_count += 1
+                    cache._adjust_counts(cred, 1)
                     cache.from_persistent_cache += 1
                     loaded += 1
                 except Exception as e:
+                    incomplete = True
                     debug(f"LAPS: Failed to load cached credential {key}: {e}")
+                    with contextlib.suppress(Exception):
+                        sqlite_cache.delete(LAPS_CACHE_CATEGORY, key)
                     continue
 
-            if loaded > 0:
-                debug(f"LAPS: Loaded {loaded} credentials from persistent cache ({expired} expired)")
+            if loaded > 0 and not incomplete:
+                debug(f"LAPS: Loaded {loaded} credentials from persistent cache")
                 return cache
-            else:
-                debug("LAPS: All cached credentials were expired or invalid")
+            if loaded > 0:
+                debug(
+                    f"LAPS: Persistent cache is incomplete ({loaded} valid, "
+                    f"{expired} expired); refreshing from AD"
+                )
                 return None
+            debug("LAPS: All cached credentials were expired or invalid")
+            return None
 
         except Exception as e:
             debug(f"LAPS: Failed to load from persistent cache: {e}")

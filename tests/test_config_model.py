@@ -88,19 +88,16 @@ class TestBloodHoundConfigInit:
         assert config.bh_password is None
         assert config.bh_api_key is None
         assert config.bh_api_key_id is None
-        assert config.bh_type is None
 
     def test_custom_initialization(self):
         """Should accept custom values"""
         config = BloodHoundConfig(
             bh_opengraph=True,
-            bh_connector="http://localhost:8080",
-            bh_type="bhce"
+            bh_connector="http://localhost:8080"
         )
 
         assert config.bh_opengraph is True
         assert config.bh_connector == "http://localhost:8080"
-        assert config.bh_type == "bhce"
 
 
 # ============================================================================
@@ -116,7 +113,6 @@ class TestFromArgsAndConfig:
         config = BloodHoundConfig.from_args_and_config(mock_args_minimal)
 
         assert config.bh_opengraph is False
-        assert config.bh_type == "bhce"  # Default when neither bhce nor legacy set
 
     def test_with_credentials(self, mock_args_with_creds):
         """Should create config with credentials"""
@@ -126,7 +122,6 @@ class TestFromArgsAndConfig:
         assert config.bh_connector == "http://localhost:8080"
         assert config.bh_username == "admin"
         assert config.bh_password == "password123"
-        assert config.bh_type == "bhce"
 
     def test_with_api_key(self, mock_args_with_api_key):
         """Should create config with API key credentials"""
@@ -134,14 +129,6 @@ class TestFromArgsAndConfig:
 
         assert config.bh_api_key == "api_key_123"
         assert config.bh_api_key_id == "key_id_456"
-
-
-
-    def test_default_type_is_bhce(self, mock_args_minimal):
-        """Default type should be 'bhce' when neither flag is set"""
-        config = BloodHoundConfig.from_args_and_config(mock_args_minimal)
-
-        assert config.bh_type == "bhce"
 
 # ============================================================================
 # Unit Tests: has_credentials

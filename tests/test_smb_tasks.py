@@ -282,29 +282,69 @@ class TestCrawlTasks:
         assert not results[0][0].startswith("\\")
 
     @patch('taskhound.smb.tasks.warn')
-    def test_catches_and_logs_crawl_exception(self, mock_warn):
-        """Should catch exceptions during crawl and log warning."""
+    def test_unreadable_subdirectory_warns_and_continues_siblings(self, mock_warn):
+        """An unreadable subdirectory must not abort the crawl of sibling tasks."""
         mock_smb = MagicMock()
 
-        # First listPath call for initial access check should succeed
-        # Second call (in recurse) should raise an exception
-        call_count = [0]
-        def side_effect(*args):
-            call_count[0] += 1
-            if call_count[0] == 1:
-                # Initial root access check succeeds
-                return []
-            else:
-                # Subsequent call in recurse raises exception
-                raise Exception("Network connection lost")
+        bad_dir = MagicMock()
+        bad_dir.get_longname.return_value = "BadFolder"
+        bad_dir.is_directory.return_value = True
 
-        mock_smb.listPath.side_effect = side_effect
+        good_task = MagicMock()
+        good_task.get_longname.return_value = "GoodTask"
+        good_task.is_directory.return_value = False
 
-        # Should not raise, but should log warning
-        crawl_tasks(mock_smb)
+        def mock_listpath(share, path):
+            if "BadFolder" in path:
+                raise Exception("STATUS_ACCESS_DENIED")
+            return [bad_dir, good_task]
 
-        # Verify warning was logged about the crawl error
+        mock_smb.listPath.side_effect = mock_listpath
+        mock_smb.getFile.side_effect = lambda s, p, c: c(b"<Task/>")
+
+        results = crawl_tasks(mock_smb)
+
+        assert len(results) == 1
+        assert results[0][0].endswith("GoodTask")
         mock_warn.assert_called()
-        warn_call = mock_warn.call_args[0][0]
-        assert "Crawl error" in warn_call
+        assert "Failed to list" in mock_warn.call_args[0][0]
+
+    def test_root_listed_only_once(self):
+        """crawl_tasks must not list the root twice (precheck + recurse)."""
+        mock_smb = MagicMock()
+
+        task = MagicMock()
+        task.get_longname.return_value = "OnlyTask"
+        task.is_directory.return_value = False
+
+        mock_smb.listPath.return_value = [task]
+        mock_smb.getFile.side_effect = lambda s, p, c: c(b"<Task/>")
+
+        results = crawl_tasks(mock_smb)
+
+        assert len(results) == 1
+        assert mock_smb.listPath.call_count == 1
+
+    @patch('taskhound.smb.tasks.warn')
+    def test_nested_crawl_exception_is_not_swallowed_by_root_handler(self, mock_warn):
+        """Unexpected errors below the root are logged, not reported as root failure."""
+        mock_smb = MagicMock()
+
+        subdir = MagicMock()
+        subdir.get_longname.return_value = "SubFolder"
+        subdir.is_directory.return_value = True
+
+        def mock_listpath(share, path):
+            if "SubFolder" in path:
+                raise Exception("Network connection lost")
+            return [subdir]
+
+        mock_smb.listPath.side_effect = mock_listpath
+
+        # Should not raise, but should warn about the unreadable subdirectory
+        results = crawl_tasks(mock_smb)
+
+        assert results == []
+        mock_warn.assert_called()
+        assert "Failed to list" in mock_warn.call_args[0][0]
 
