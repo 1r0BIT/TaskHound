@@ -30,13 +30,14 @@ domain = "SHINRA.LOCAL"
 [target]
 dc_ip = "10.0.0.1"
 threads = 10
-timeout = 30  # connection timeout in seconds (default: 5)
+timeout = 30  # example override; connection timeout in seconds (default: 5)
 
 [bloodhound]
 live = true
 connector = "http://127.0.0.1:8080"
 api_key = "YOUR_API_KEY"           # Secret key value
 api_key_id = "YOUR_KEY_ID"         # Key ID
+# timeout = 120                    # Optional HTTP timeout override in seconds
 
 [bloodhound.opengraph]
 mode = "upload"   # off | generate | upload

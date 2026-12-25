@@ -40,7 +40,7 @@ taskhound -u cloud.strife -p 'Buster$word97!' -d shinra.local --dc 10.0.0.1 --au
 
 ### Data Source Priority
 
-TaskHound tries BloodHound first (if configured via `--bloodhound-*` options), then falls back to LDAP. BloodHound is faster and doesn't generate LDAP traffic, but requires a running BloodHound CE instance with recent data.
+TaskHound tries BloodHound first (if configured via `--bh-*` options such as `--bh-live`/`--bh-data` or the `[bloodhound]` config section), then falls back to LDAP. BloodHound is faster and doesn't generate LDAP traffic, but requires a running BloodHound CE instance with recent data.
 
 ### Smart Filtering
 

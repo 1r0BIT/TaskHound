@@ -6,7 +6,7 @@ TaskHound defaults to plain text on stdout because that's what you need 90% of t
 
 | Format | Flag | What you get |
 |--------|------|-------------|
-| `plain` | `-o plain` | Text tables to stdout and file. The default. |
+| `plain` | `-o plain` | Text tables to stdout and files (`tasks.txt`, plus `services.txt` when services are found). The default. |
 | `json` | `-o json` | Machine-readable JSON. For when humans aren't the audience. |
 | `csv` | `-o csv` | Spreadsheet-friendly. Management loves spreadsheets. |
 | `html` | `-o html` | Self-contained HTML report with severity scoring. The fancy one. |
@@ -33,7 +33,8 @@ All output goes under `--output-dir` (default: `./output`), organized by format:
 ├── plain/
 │   ├── summary.txt
 │   └── <host>/
-│       └── tasks.txt
+│       ├── tasks.txt
+│       └── services.txt            # When service rows exist
 ├── json/
 │   └── taskhound_results.json
 ├── csv/
@@ -43,7 +44,7 @@ All output goes under `--output-dir` (default: `./output`), organized by format:
 │   └── taskhound_report.html
 └── raw_backups/                     # Unless --disable backup
     └── <host>/
-        ├── tasks/*.xml
+        ├── tasks/Windows/System32/Tasks/
         └── dpapi_loot/              # With --loot
             ├── masterkeys/
             └── credentials/
@@ -83,7 +84,7 @@ By default (unless you pass `--disable backup`), TaskHound saves the raw XML fil
 
 - Offline re-analysis later without touching the network again
 - Evidence preservation for reports
-- Feeding into `taskhound --offline-disk` on a different machine
+- Feeding into `taskhound --offline <raw_backups/HOSTNAME>` on a different machine
 
 If you used `--loot` for DPAPI credential extraction, the raw DPAPI blobs (masterkeys and credential files) are saved alongside the XMLs.
 

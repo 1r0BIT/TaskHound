@@ -10,7 +10,14 @@ If you've already collected task XMLs (from a previous TaskHound run, or manuall
 taskhound --offline /path/to/backups/HOSTNAME
 ```
 
-The directory should contain task XML files. TaskHound will parse, classify, and report on them exactly like online mode, minus the network bits. No credentials needed, no SMB, no DNS headaches. It's honestly kind of relaxing.
+Accepted layouts:
+
+- A TaskHound raw backup host directory: `<HOSTNAME>/tasks/Windows/System32/Tasks/...` (also `<HOSTNAME>/tasks/...` or `<HOSTNAME>/Windows/System32/Tasks/...`)
+- A flat directory containing task XML files directly
+- A parent directory containing one subdirectory per host
+- A `dpapi_loot` directory (`masterkeys/`, `credentials/`) with `--dpapi-key`
+
+The host name is taken from the directory name (or `--disk-hostname` for `--offline-disk`). TaskHound will parse, classify, and report on the task XMLs exactly like online mode, minus the network bits. No credentials needed, no SMB, no DNS headaches. It's honestly kind of relaxing.
 
 SID resolution won't work without network access, so you'll see raw SIDs where names would normally be. You can work around this by combining with `--dc` and credentials if the domain is reachable from your analysis box, but at that point you might as well run online mode.
 
@@ -28,7 +35,7 @@ TaskHound will find `Windows\System32\Tasks` on its own, extract the hostname fr
 taskhound --offline-disk /mnt/disk --disk-hostname ACTUALNAME
 ```
 
-You can't combine `--offline` and `--offline-disk`. Pick one. I know, how restrictive.
+By default TaskHound keeps its extracted copy under `--output-dir`; with `--disable backup` it uses a temporary copy and removes it after processing. You can't combine `--offline` and `--offline-disk`. Pick one. I know, how restrictive.
 
 ## Offline Service Enumeration
 
